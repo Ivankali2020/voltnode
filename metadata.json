@@ -1,0 +1,6 @@
+{
+  "name": "VoltNode",
+  "description": "Neo-Brutalist V2Ray VPN manager with 15-minute auto-sync from barry-far/V2ray-Config, TCP latency probing, -1ms pruning, and IP country grouping.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

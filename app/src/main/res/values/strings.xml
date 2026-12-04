@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">VoltNode</string>
+    <string name="notice_title">CONFIG SOURCE &amp; DYOR</string>
+    <string name="notice_source_en">Auto-fetched every 15 min from github.com/barry-far/V2ray-Config, TCP ping-checked, and -1ms nodes are removed.</string>
+    <string name="notice_source_mm">ဤ VPN config များကို public GitHub (barry-far/V2ray-Config) မှ ၁၅ မိနစ်တစ်ကြိမ် အလိုအလျောက်ရယူပြီး ping စစ်ဆေးကာ -1ms server များကို ဖယ်ရှားပေးပါသည်။</string>
+    <string name="notice_dyor_mm">DYOR (ကိုယ်တိုင်စိစစ်အသုံးပြုပါ) — Public free config များဖြစ်သဖြင့် ဘဏ်လုပ်ငန်းနှင့် အရေးကြီးအကောင့်များတွင် မသုံးမီ လုံခြုံရေးအတွက် မိမိဘာသာ စိစစ်ဆုံးဖြတ်ပါ။</string>
+</resources>
