@@ -33,10 +33,10 @@ import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.LightMode
-import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.Dns
-import androidx.compose.material.icons.outlined.Sync
+import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -73,6 +73,7 @@ import androidx.navigation.compose.rememberNavController
 import com.example.domain.model.ServerNode
 import com.example.ui.components.BrutalBorderWidth
 import com.example.ui.components.CustomConfigImportSheet
+import com.example.ui.components.FullScreenQrScannerOverlay
 import com.example.ui.components.ServerDetailSheet
 import com.example.ui.components.StatusDot
 import com.example.ui.screens.ConnectDashboardScreen
@@ -101,7 +102,7 @@ private enum class VoltNavItem(
 ) {
   CONNECT(VoltRoutes.DASHBOARD, "CONNECT", Icons.Filled.Bolt, Icons.Outlined.Bolt),
   SERVERS(VoltRoutes.SERVERS, "SERVERS", Icons.Filled.Dns, Icons.Outlined.Dns),
-  SYNC(VoltRoutes.SYNC, "SYNC 15M", Icons.Filled.Sync, Icons.Outlined.Sync),
+  SYNC(VoltRoutes.SYNC, "RULES", Icons.Filled.Tune, Icons.Outlined.Tune),
 }
 
 @Composable
@@ -109,16 +110,6 @@ fun VoltNodeApp(viewModel: MainVpnViewModel = viewModel()) {
   val uiState by viewModel.uiState.collectAsStateWithLifecycle()
 
   VoltNodeTheme(darkTheme = uiState.isDarkTheme) {
-    val view = LocalView.current
-    if (!view.isInEditMode) {
-      SideEffect {
-        val window = (view.context as? Activity)?.window ?: return@SideEffect
-        val controller = WindowCompat.getInsetsController(window, view)
-        controller.isAppearanceLightStatusBars = !uiState.isDarkTheme
-        controller.isAppearanceLightNavigationBars = !uiState.isDarkTheme
-      }
-    }
-
     VoltNodeScaffold(uiState = uiState, viewModel = viewModel)
   }
 }
@@ -134,6 +125,21 @@ private fun VoltNodeScaffold(uiState: MainUiState, viewModel: MainVpnViewModel) 
 
   var pendingServerToConnect by remember { mutableStateOf<ServerNode?>(null) }
   var showCustomImportSheet by remember { mutableStateOf(false) }
+  var showFullScreenQrScanner by remember { mutableStateOf(false) }
+  var importUriInput by remember { mutableStateOf("") }
+  var pendingScannedQr by remember { mutableStateOf<String?>(null) }
+  var qrScanHint by remember { mutableStateOf<String?>(null) }
+
+  val view = LocalView.current
+  if (!view.isInEditMode) {
+    SideEffect {
+      val window = (view.context as? Activity)?.window ?: return@SideEffect
+      val controller = WindowCompat.getInsetsController(window, view)
+      val useLightSystemBars = !uiState.isDarkTheme && !showFullScreenQrScanner
+      controller.isAppearanceLightStatusBars = useLightSystemBars
+      controller.isAppearanceLightNavigationBars = useLightSystemBars
+    }
+  }
 
   val vpnConsentLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -175,12 +181,12 @@ private fun VoltNodeScaffold(uiState: MainUiState, viewModel: MainVpnViewModel) 
     when (val s = uiState.syncState) {
       is SyncBannerState.Completed -> {
         snackbarHostState.showSnackbar(
-          "Synced ${s.liveCount} live nodes • Purged ${s.purgedCount} (-1ms)"
+          "Probed ${s.liveCount} live nodes • Removed ${s.purgedCount} dead/invalid"
         )
         viewModel.dismissSyncBanner()
       }
       is SyncBannerState.Failed -> {
-        snackbarHostState.showSnackbar("Sync error: ${s.message}")
+        snackbarHostState.showSnackbar("Probe error: ${s.message}")
         viewModel.dismissSyncBanner()
       }
       else -> Unit
@@ -194,24 +200,37 @@ private fun VoltNodeScaffold(uiState: MainUiState, viewModel: MainVpnViewModel) 
       xrayJson = uiState.inspectedXrayJson,
       onDismiss = { viewModel.inspectServer(null) },
       onConnect = { requestConnect(it) },
-      onDeleteCustom =
-        if (inspected.isCustom) {
-          {
-            viewModel.deleteCustomServer(inspected.id)
-            scope.launch { snackbarHostState.showSnackbar("Removed custom node") }
-          }
-        } else null,
+      onDeleteCustom = {
+        viewModel.deleteCustomServer(inspected.id)
+        scope.launch { snackbarHostState.showSnackbar("Removed custom node") }
+      },
       onCopiedMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
     )
   }
 
-  if (showCustomImportSheet) {
+  if (showCustomImportSheet && !showFullScreenQrScanner) {
     CustomConfigImportSheet(
+      uriInput = importUriInput,
+      onUriInputChange = { importUriInput = it },
+      externalScannedQr = pendingScannedQr,
+      externalHint = qrScanHint,
+      onClearExternalQr = {
+        pendingScannedQr = null
+        qrScanHint = null
+      },
+      onOpenFullScreenQrScanner = {
+        qrScanHint = null
+        showFullScreenQrScanner = true
+      },
       importState = uiState.customImportState,
       onImportRawText = { raw -> viewModel.importCustomConfigs(raw) },
       onResetState = { viewModel.resetCustomImportState() },
       onConnectServer = { node -> requestConnect(node) },
-      onDismiss = { showCustomImportSheet = false },
+      onDismiss = {
+        pendingScannedQr = null
+        qrScanHint = null
+        showCustomImportSheet = false
+      },
     )
   }
 
@@ -291,18 +310,11 @@ private fun VoltNodeScaffold(uiState: MainUiState, viewModel: MainVpnViewModel) 
             composable(VoltRoutes.DASHBOARD) {
               ConnectDashboardScreen(
                 uiState = uiState,
-                onConnectFastest = {
-                  requestConnect(uiState.fastestInRegion ?: uiState.fastestOverall)
-                },
+                onConnectFastest = { requestConnect(uiState.fastestOverall) },
+                onConnectServer = { requestConnect(it) },
+                onInspectServer = { viewModel.inspectServer(it) },
                 onDisconnect = { viewModel.disconnectTunnel() },
-                onTriggerSync = { viewModel.triggerFullSync() },
-                onNavigateToAllServers = {
-                  navController.navigate(VoltRoutes.SERVERS) {
-                    popUpTo(VoltRoutes.DASHBOARD) { saveState = true }
-                    launchSingleTop = true
-                    restoreState = true
-                  }
-                },
+                onReprobePool = { viewModel.recheckExistingPool() },
                 onOpenCustomImport = { showCustomImportSheet = true },
                 onPingHeroServer = { srv ->
                   viewModel.pingHeroServer(srv) { msg ->
@@ -317,7 +329,6 @@ private fun VoltNodeScaffold(uiState: MainUiState, viewModel: MainVpnViewModel) 
             composable(VoltRoutes.SERVERS) {
               ServersDirectoryScreen(
                 uiState = uiState,
-                onSelectRegion = { viewModel.selectRegion(it) },
                 onSelectProtocol = { viewModel.selectProtocolFilter(it) },
                 onSearchChange = { viewModel.updateSearchQuery(it) },
                 onConnectServer = { requestConnect(it) },
@@ -333,18 +344,32 @@ private fun VoltNodeScaffold(uiState: MainUiState, viewModel: MainVpnViewModel) 
             composable(VoltRoutes.SYNC) {
               SyncAndRulesScreen(
                 uiState = uiState,
-                onToggleAutoSync15m = { viewModel.toggleAutoSync15m(it) },
                 onToggleAutoFailover = { viewModel.toggleAutoFailover(it) },
                 onToggleDarkTheme = { viewModel.toggleDarkTheme(it) },
                 onToggleTlsFragment = { viewModel.toggleTlsFragment(it) },
                 onToggleAntiDpiOnly = { viewModel.toggleAntiDpiOnly(it) },
-                onSelectFeed = { viewModel.selectFeed(it) },
-                onTriggerFullSync = { viewModel.triggerFullSync() },
+                onReprobePool = { viewModel.recheckExistingPool() },
+                onOpenCustomImport = { showCustomImportSheet = true },
               )
             }
           }
         }
       }
+    }
+
+    if (showFullScreenQrScanner) {
+      FullScreenQrScannerOverlay(
+        onQrDetected = { rawQr ->
+          pendingScannedQr = rawQr
+          qrScanHint = "QR code scanned. Probing latency..."
+          showFullScreenQrScanner = false
+        },
+        onScanError = { msg ->
+          qrScanHint = msg
+          showFullScreenQrScanner = false
+        },
+        onClose = { showFullScreenQrScanner = false },
+      )
     }
   }
 }

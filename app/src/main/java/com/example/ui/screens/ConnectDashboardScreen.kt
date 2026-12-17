@@ -24,23 +24,18 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
@@ -49,15 +44,11 @@ import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Sync
-import androidx.compose.material.icons.filled.WarningAmber
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.VerticalDivider
-import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -70,16 +61,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import com.example.R
-import com.example.domain.model.GeoRegionHelper
-import com.example.domain.model.RegionBucket
 import com.example.domain.model.ServerNode
 import com.example.ui.MainUiState
 import com.example.ui.SyncBannerState
@@ -102,9 +88,10 @@ import com.example.vpn.TunnelState
 fun ConnectDashboardScreen(
   uiState: MainUiState,
   onConnectFastest: () -> Unit,
+  onConnectServer: (ServerNode) -> Unit,
+  onInspectServer: (ServerNode) -> Unit,
   onDisconnect: () -> Unit,
-  onTriggerSync: () -> Unit,
-  onNavigateToAllServers: () -> Unit,
+  onReprobePool: () -> Unit,
   onOpenCustomImport: () -> Unit,
   onPingHeroServer: (ServerNode) -> Unit,
   onDismissFailoverNote: () -> Unit,
@@ -112,6 +99,9 @@ fun ConnectDashboardScreen(
   modifier: Modifier = Modifier,
 ) {
   val brutal = LocalBrutalPalette.current
+  val fastestFive = remember(uiState.allServers) {
+    uiState.allServers.sortedBy { it.latencyMs }.take(5)
+  }
 
   LazyColumn(
     modifier = modifier.fillMaxSize().background(MaterialTheme.colorScheme.background),
@@ -167,7 +157,8 @@ fun ConnectDashboardScreen(
         uiState = uiState,
         onConnectFastest = onConnectFastest,
         onDisconnect = onDisconnect,
-        onTriggerSync = onTriggerSync,
+        onReprobePool = onReprobePool,
+        onOpenCustomImport = onOpenCustomImport,
         onPingHeroServer = onPingHeroServer,
         onSetMaxPing = onSetMaxPing,
       )
@@ -192,58 +183,10 @@ fun ConnectDashboardScreen(
           contentPadding = PaddingValues(12.dp),
         ) {
           Text(
-            text = "SYNC ERROR: ${failed.message}",
+            text = "PROBE ERROR: ${failed.message}",
             style = MaterialTheme.typography.bodyMedium,
             color = HazardRed,
           )
-        }
-      }
-    }
-
-    item(key = "unified_telemetry_strip") {
-      UnifiedTelemetryBar(uiState = uiState)
-    }
-
-    item(key = "browse_servers_cta") {
-      BrutalCard(
-        backgroundColor = MaterialTheme.colorScheme.surface,
-        borderColor = brutal.cardBorder,
-        shadowColor = brutal.hardShadow,
-        onClick = onNavigateToAllServers,
-        modifier = Modifier.testTag("view_all_servers_button"),
-        contentPadding = PaddingValues(16.dp),
-      ) {
-        Row(
-          modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.SpaceBetween,
-          verticalAlignment = Alignment.CenterVertically,
-        ) {
-          Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(
-              text = "SERVER TABLE & REGIONS",
-              style = MaterialTheme.typography.titleMedium,
-              color = brutal.accentText,
-            )
-            Text(
-              text =
-                "${uiState.allServers.size} live nodes across ${uiState.regionBuckets.size} countries",
-              style = MaterialTheme.typography.bodyMedium,
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-          }
-          Box(
-            modifier =
-              Modifier.size(38.dp)
-                .background(ElectricYellow)
-                .border(BrutalBorderWidth, PureBlack),
-            contentAlignment = Alignment.Center,
-          ) {
-            Icon(
-              imageVector = Icons.AutoMirrored.Filled.ArrowForward,
-              contentDescription = "Open server table",
-              tint = PureBlack,
-            )
-          }
         }
       }
     }
@@ -259,24 +202,31 @@ fun ConnectDashboardScreen(
       ) {
         Row(
           modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.SpaceBetween,
+          horizontalArrangement = Arrangement.spacedBy(12.dp),
           verticalAlignment = Alignment.CenterVertically,
         ) {
-          Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+          Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+          ) {
             Text(
               text = "ADD CUSTOM CONFIG",
               style = MaterialTheme.typography.titleMedium,
               color = brutal.accentText,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
             )
             Text(
-              text = "Scan QR code or paste URI from clipboard",
+              text = "Scan QR or paste URI",
               style = MaterialTheme.typography.bodyMedium,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
+              maxLines = 2,
+              overflow = TextOverflow.Ellipsis,
             )
           }
           Box(
             modifier =
-              Modifier.size(38.dp)
+              Modifier.size(40.dp)
                 .background(ElectricYellow)
                 .border(BrutalBorderWidth, PureBlack),
             contentAlignment = Alignment.Center,
@@ -291,76 +241,41 @@ fun ConnectDashboardScreen(
       }
     }
 
-    item(key = "source_dyor_notice") {
-      SourceDyorNoticeCard()
-    }
-  }
-}
-
-@Composable
-private fun SourceDyorNoticeCard() {
-  val brutal = LocalBrutalPalette.current
-  BrutalCard(
-    backgroundColor = MaterialTheme.colorScheme.surfaceVariant,
-    borderColor = brutal.cardBorder,
-    shadowColor = brutal.hardShadow,
-    borderWidth = BrutalBorderWidth,
-    shadowOffset = BrutalShadowOffset,
-    modifier = Modifier.testTag("source_dyor_notice_card"),
-    contentPadding = PaddingValues(14.dp),
-  ) {
-    Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-      Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
-      ) {
+    if (fastestFive.isNotEmpty()) {
+      item(key = "fastest_servers_header") {
         Row(
+          modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+          horizontalArrangement = Arrangement.SpaceBetween,
           verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-          Icon(
-            imageVector = Icons.Default.WarningAmber,
-            contentDescription = "DYOR notice",
-            tint = brutal.accentText,
-            modifier = Modifier.size(18.dp),
-          )
           Text(
-            text = stringResource(R.string.notice_title),
+            text = "FASTEST SERVERS",
             style = MaterialTheme.typography.labelLarge,
             fontFamily = JetBrainsMonoFamily,
+            fontWeight = FontWeight.Bold,
             color = brutal.accentText,
           )
+          Text(
+            text = "TOP ${fastestFive.size}",
+            style = MaterialTheme.typography.labelSmall,
+            fontFamily = JetBrainsMonoFamily,
+            fontWeight = FontWeight.Bold,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
         }
-        BrutalBadge(
-          text = "DYOR",
-          backgroundColor = ElectricYellow,
-          contentColor = PureBlack,
-        )
       }
 
-      Text(
-        text = stringResource(R.string.notice_source_en),
-        style = MaterialTheme.typography.bodyMedium,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-      )
-
-      HorizontalDivider(thickness = 1.dp, color = brutal.cardBorder)
-
-      Text(
-        text = stringResource(R.string.notice_source_mm),
-        style = MaterialTheme.typography.bodyLarge,
-        fontFamily = FontFamily.Default,
-        color = MaterialTheme.colorScheme.onSurface,
-      )
-
-      Text(
-        text = stringResource(R.string.notice_dyor_mm),
-        style = MaterialTheme.typography.bodyLarge,
-        fontFamily = FontFamily.Default,
-        fontWeight = FontWeight.Medium,
-        color = brutal.accentText,
-      )
+      items(fastestFive, key = { it.id }) { node ->
+        val isActive =
+          (uiState.tunnelState as? TunnelState.Connected)?.server?.id == node.id ||
+            (uiState.tunnelState as? TunnelState.Connecting)?.server?.id == node.id
+        BrutalServerRowCard(
+          node = node,
+          isActive = isActive,
+          onSelect = { onConnectServer(node) },
+          onInspect = { onInspectServer(node) },
+        )
+      }
     }
   }
 }
@@ -370,7 +285,8 @@ private fun HeroConnectionPanel(
   uiState: MainUiState,
   onConnectFastest: () -> Unit,
   onDisconnect: () -> Unit,
-  onTriggerSync: () -> Unit,
+  onReprobePool: () -> Unit,
+  onOpenCustomImport: () -> Unit,
   onPingHeroServer: (ServerNode) -> Unit,
   onSetMaxPing: (Int) -> Unit,
 ) {
@@ -503,7 +419,7 @@ private fun HeroConnectionPanel(
           SessionTimerBadge(connectedSinceMs = tunnel.connectedSinceMs)
         } else {
           BrutalBadge(
-            text = if (uiState.autoSync15mEnabled) "15M AUTO" else "MANUAL",
+            text = if (uiState.antiDpiOnlyEnabled) "ANTI-DPI" else "LOCAL POOL",
             backgroundColor = MaterialTheme.colorScheme.surfaceVariant,
             contentColor = brutal.accentText,
             borderColor = brutal.cardBorder,
@@ -529,8 +445,7 @@ private fun HeroConnectionPanel(
             ) {
               Column(modifier = Modifier.weight(1f)) {
                 Text(
-                  text =
-                    "${GeoRegionHelper.flagEmojiFor(srv.countryCode)} ${srv.countryName.uppercase()}",
+                  text = srv.remark.ifBlank { srv.host }.uppercase(),
                   style = MaterialTheme.typography.headlineLarge,
                   color = PureBlack,
                   maxLines = 1,
@@ -556,9 +471,11 @@ private fun HeroConnectionPanel(
           is TunnelState.Connecting -> {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
               Text(
-                text = "PROBING ${animatedTunnel.server.countryCode} NODE",
+                text = "PROBING ${animatedTunnel.server.remark.ifBlank { animatedTunnel.server.host }.uppercase()}",
                 style = MaterialTheme.typography.headlineMedium,
                 color = brutal.accentText,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
               )
               Text(
                 text = "${animatedTunnel.server.protocol.label} • ${animatedTunnel.server.host}:${animatedTunnel.server.port}",
@@ -587,7 +504,7 @@ private fun HeroConnectionPanel(
             }
           }
           is TunnelState.Disconnected -> {
-            val target = uiState.fastestInRegion ?: uiState.fastestOverall
+            val target = uiState.fastestOverall
             if (target != null) {
               Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 val pingCap = if (uiState.maxPingMs > 0) " (<${uiState.maxPingMs}MS)" else ""
@@ -603,8 +520,7 @@ private fun HeroConnectionPanel(
                 ) {
                   Column(modifier = Modifier.weight(1f)) {
                     Text(
-                      text =
-                        "${GeoRegionHelper.flagEmojiFor(target.countryCode)} ${target.countryName.uppercase()}",
+                      text = target.remark.ifBlank { target.host }.uppercase(),
                       style = MaterialTheme.typography.headlineLarge,
                       color = MaterialTheme.colorScheme.onSurface,
                       maxLines = 1,
@@ -666,7 +582,7 @@ private fun HeroConnectionPanel(
                   }
                 } else {
                   Text(
-                    text = "AWAITING LIVE NODES",
+                    text = "NO SERVERS ADDED",
                     style = MaterialTheme.typography.headlineMedium,
                     color = MaterialTheme.colorScheme.onSurface,
                   )
@@ -674,9 +590,9 @@ private fun HeroConnectionPanel(
                     when (val s = uiState.syncState) {
                       is SyncBannerState.Completed ->
                         if (s.liveCount == 0)
-                          "0 servers opened Facebook under ${uiState.maxPingMs}ms. Switch Feed in Rules or tap SYNC again."
-                        else "Tap SYNC to fetch and benchmark barry-far/V2ray-Config."
-                      else -> "Tap SYNC to fetch and benchmark barry-far/V2ray-Config."
+                          "0 servers passed verification. Import a V2Ray URI, QR code, or subscription URL."
+                        else "Import your V2Ray URI, QR code, or subscription URL to benchmark and connect."
+                      else -> "Import your V2Ray URI, QR code, or subscription URL to benchmark and connect."
                     }
                   Text(
                     text = syncMsg,
@@ -736,7 +652,7 @@ private fun HeroConnectionPanel(
             )
           }
           else -> {
-            val target = uiState.fastestInRegion ?: uiState.fastestOverall
+            val target = uiState.fastestOverall
             BrutalButton(
               label = "CONNECT FASTEST",
               onClick = {
@@ -765,24 +681,44 @@ private fun HeroConnectionPanel(
           }
         }
 
-        BrutalButton(
-          label = "SYNC",
-          onClick = onTriggerSync,
-          enabled = uiState.syncState !is SyncBannerState.Running,
-          backgroundColor =
-            if (isConnected) PureBlack else MaterialTheme.colorScheme.surfaceVariant,
-          contentColor = if (isConnected) ElectricYellow else brutal.accentText,
-          borderColor = if (isConnected) PureBlack else brutal.cardBorder,
-          shadowColor = if (isConnected) PureBlack else brutal.hardShadow,
-          modifier = Modifier.testTag("hero_sync_button"),
-          leadingIcon = {
-            Icon(
-              imageVector = Icons.Default.Refresh,
-              contentDescription = "Sync configs now",
-              tint = if (isConnected) ElectricYellow else brutal.accentText,
-            )
-          },
-        )
+        val hasAnyServers = uiState.allServers.isNotEmpty() || uiState.totalFacebookVerifiedCount > 0
+        if (hasAnyServers) {
+          BrutalButton(
+            label = "RE-PROBE",
+            onClick = onReprobePool,
+            enabled = uiState.syncState !is SyncBannerState.Running,
+            backgroundColor =
+              if (isConnected) PureBlack else MaterialTheme.colorScheme.surfaceVariant,
+            contentColor = if (isConnected) ElectricYellow else brutal.accentText,
+            borderColor = if (isConnected) PureBlack else brutal.cardBorder,
+            shadowColor = if (isConnected) PureBlack else brutal.hardShadow,
+            modifier = Modifier.testTag("hero_reprobe_button"),
+            leadingIcon = {
+              Icon(
+                imageVector = Icons.Default.Refresh,
+                contentDescription = "Re-probe saved servers now",
+                tint = if (isConnected) ElectricYellow else brutal.accentText,
+              )
+            },
+          )
+        } else {
+          BrutalButton(
+            label = "IMPORT",
+            onClick = onOpenCustomImport,
+            backgroundColor = MaterialTheme.colorScheme.surfaceVariant,
+            contentColor = brutal.accentText,
+            borderColor = brutal.cardBorder,
+            shadowColor = brutal.hardShadow,
+            modifier = Modifier.testTag("hero_import_button"),
+            leadingIcon = {
+              Icon(
+                imageVector = Icons.Default.QrCodeScanner,
+                contentDescription = "Import V2Ray config or QR",
+                tint = brutal.accentText,
+              )
+            },
+          )
+        }
       }
     }
   }
@@ -848,55 +784,6 @@ private fun SyncProgressCard(running: SyncBannerState.Running) {
 }
 
 @Composable
-private fun UnifiedTelemetryBar(uiState: MainUiState) {
-  val brutal = LocalBrutalPalette.current
-  Box(modifier = Modifier.fillMaxWidth().padding(end = BrutalShadowOffset, bottom = BrutalShadowOffset)) {
-    Box(
-      modifier =
-        Modifier.matchParentSize()
-          .offset(x = BrutalShadowOffset, y = BrutalShadowOffset)
-          .background(brutal.hardShadow)
-    )
-    Row(
-      modifier =
-        Modifier.fillMaxWidth()
-          .height(IntrinsicSize.Min)
-          .background(MaterialTheme.colorScheme.surface)
-          .border(BrutalBorderWidth, brutal.cardBorder),
-    ) {
-      TelemetryCell(
-        label = "LIVE",
-        value = uiState.allServers.size.toString(),
-        accentColor = SignalGreen,
-        modifier = Modifier.weight(1f),
-      )
-      VerticalDivider(
-        thickness = 1.5.dp,
-        color = brutal.cardBorder,
-        modifier = Modifier.fillMaxHeight(),
-      )
-      TelemetryCell(
-        label = "PURGED -1MS",
-        value = uiState.lastPurgedCount.toString(),
-        accentColor = HazardRed,
-        modifier = Modifier.weight(1f),
-      )
-      VerticalDivider(
-        thickness = 1.5.dp,
-        color = brutal.cardBorder,
-        modifier = Modifier.fillMaxHeight(),
-      )
-      NextSyncCell(
-        autoSyncEnabled = uiState.autoSync15mEnabled,
-        lastSyncMs = uiState.lastSyncMs,
-        accentColor = brutal.accentText,
-        modifier = Modifier.weight(1f),
-      )
-    }
-  }
-}
-
-@Composable
 private fun SessionTimerBadge(connectedSinceMs: Long) {
   val nowMs by rememberTickingNow(active = true)
   val elapsedSec = ((nowMs - connectedSinceMs) / 1000L).coerceAtLeast(0L)
@@ -904,31 +791,6 @@ private fun SessionTimerBadge(connectedSinceMs: Long) {
     text = formatDuration(elapsedSec),
     backgroundColor = PureBlack,
     contentColor = ElectricYellow,
-  )
-}
-
-@Composable
-private fun NextSyncCell(
-  autoSyncEnabled: Boolean,
-  lastSyncMs: Long,
-  accentColor: Color,
-  modifier: Modifier = Modifier,
-) {
-  val nowMs by rememberTickingNow(active = autoSyncEnabled && lastSyncMs > 0L)
-  val text =
-    if (!autoSyncEnabled) {
-      "OFF"
-    } else if (lastSyncMs <= 0L) {
-      "00:00"
-    } else {
-      val remSec = ((lastSyncMs + 15L * 60L * 1000L - nowMs) / 1000L).coerceAtLeast(0L)
-      formatDuration(remSec)
-    }
-  TelemetryCell(
-    label = "NEXT 15M",
-    value = text,
-    accentColor = accentColor,
-    modifier = modifier,
   )
 }
 
@@ -941,110 +803,6 @@ private fun rememberTickingNow(active: Boolean) =
       value = System.currentTimeMillis()
     }
   }
-
-@Composable
-private fun TelemetryCell(
-  label: String,
-  value: String,
-  accentColor: Color,
-  modifier: Modifier = Modifier,
-) {
-  Column(
-    modifier = modifier.padding(horizontal = 12.dp, vertical = 12.dp),
-    verticalArrangement = Arrangement.spacedBy(4.dp),
-  ) {
-    Text(
-      text = label,
-      style = MaterialTheme.typography.labelSmall,
-      fontFamily = JetBrainsMonoFamily,
-      color = MaterialTheme.colorScheme.onSurfaceVariant,
-      maxLines = 1,
-      overflow = TextOverflow.Ellipsis,
-    )
-    Text(
-      text = value,
-      style = MaterialTheme.typography.titleLarge,
-      fontFamily = JetBrainsMonoFamily,
-      fontWeight = FontWeight.Bold,
-      color = accentColor,
-      maxLines = 1,
-    )
-  }
-}
-
-@Composable
-fun RegionFilterStrip(
-  selectedRegion: String,
-  totalServers: Int,
-  buckets: List<RegionBucket>,
-  onSelectRegion: (String) -> Unit,
-  modifier: Modifier = Modifier,
-) {
-  LazyRow(
-    modifier = modifier.fillMaxWidth(),
-    horizontalArrangement = Arrangement.spacedBy(8.dp),
-  ) {
-    item(key = "ALL") {
-      val selected = selectedRegion == "ALL"
-      RegionChip(
-        label = "🌐 ALL ($totalServers)",
-        subLabel = "GLOBAL",
-        selected = selected,
-        onClick = { onSelectRegion("ALL") },
-        modifier = Modifier.testTag("region_chip_all"),
-      )
-    }
-    items(buckets, key = { it.countryCode }) { bucket ->
-      val selected = selectedRegion == bucket.countryCode
-      RegionChip(
-        label = "${bucket.flagEmoji} ${bucket.countryCode} (${bucket.count})",
-        subLabel = "${bucket.fastestMs}MS",
-        selected = selected,
-        onClick = { onSelectRegion(bucket.countryCode) },
-        modifier = Modifier.testTag("region_chip_${bucket.countryCode.lowercase()}"),
-      )
-    }
-  }
-}
-
-@Composable
-private fun RegionChip(
-  label: String,
-  subLabel: String,
-  selected: Boolean,
-  onClick: () -> Unit,
-  modifier: Modifier = Modifier,
-) {
-  val brutal = LocalBrutalPalette.current
-  val bg = if (selected) ElectricYellow else MaterialTheme.colorScheme.surface
-  val fg = if (selected) PureBlack else MaterialTheme.colorScheme.onSurface
-  val border = if (selected) PureBlack else brutal.cardBorder
-
-  Column(
-    modifier =
-      modifier
-        .background(bg)
-        .border(BorderStroke(BrutalBorderWidth, border))
-        .clickable(onClick = onClick)
-        .minimumInteractiveComponentSize()
-        .padding(horizontal = 12.dp, vertical = 8.dp),
-    verticalArrangement = Arrangement.spacedBy(2.dp),
-  ) {
-    Text(
-      text = label,
-      style = MaterialTheme.typography.labelLarge,
-      fontFamily = JetBrainsMonoFamily,
-      fontWeight = FontWeight.Bold,
-      color = fg,
-    )
-    Text(
-      text = subLabel,
-      style = MaterialTheme.typography.labelSmall,
-      fontFamily = JetBrainsMonoFamily,
-      color = if (selected) PureBlack.copy(alpha = 0.75f) else brutal.accentText,
-    )
-  }
-}
 
 @Composable
 fun BrutalServerRowCard(
@@ -1082,9 +840,11 @@ fun BrutalServerRowCard(
               .border(BrutalBorderWidth, if (isActive) PureBlack else brutal.cardBorder),
           contentAlignment = Alignment.Center,
         ) {
-          Text(
-            text = GeoRegionHelper.flagEmojiFor(node.countryCode),
-            style = MaterialTheme.typography.titleLarge,
+          Icon(
+            imageVector = Icons.Default.Bolt,
+            contentDescription = null,
+            tint = if (isActive) ElectricYellow else brutal.accentText,
+            modifier = Modifier.size(20.dp),
           )
         }
 
@@ -1120,15 +880,8 @@ fun BrutalServerRowCard(
               contentColor = if (isActive) ElectricYellow else brutal.accentText,
               borderColor = if (isActive) PureBlack else brutal.cardBorder,
             )
-            if (node.isCustom) {
-              BrutalBadge(
-                text = "CUSTOM",
-                backgroundColor = ElectricYellow,
-                contentColor = PureBlack,
-              )
-            }
             Text(
-              text = "${node.countryCode} • ${node.host}:${node.port}",
+              text = "${node.host}:${node.port}",
               style = MaterialTheme.typography.labelSmall,
               fontFamily = JetBrainsMonoFamily,
               color =

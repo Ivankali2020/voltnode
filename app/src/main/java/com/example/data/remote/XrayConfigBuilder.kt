@@ -122,13 +122,20 @@ object XrayConfigBuilder {
   }
 
   fun isProbeableConfig(node: ServerNode): Boolean {
-    if (node.host.isBlank() || node.port !in 1..65535) return false
-    return when (node.protocol) {
-      V2RayProtocol.VLESS,
-      V2RayProtocol.VMESS,
-      V2RayProtocol.TROJAN -> node.userIdOrPassword.isNotBlank()
-      V2RayProtocol.SS -> node.encryptionOrMethod.isNotBlank()
+    if (!V2RayConfigParser.isValidHost(node.host) || node.port !in 1..65535) return false
+    val hasCredential =
+      when (node.protocol) {
+        V2RayProtocol.VLESS,
+        V2RayProtocol.VMESS,
+        V2RayProtocol.TROJAN -> node.userIdOrPassword.isNotBlank()
+        V2RayProtocol.SS -> node.encryptionOrMethod.isNotBlank()
+      }
+    if (!hasCredential) return false
+    if (node.tlsSecurity.equals("reality", ignoreCase = true)) {
+      val details = V2RayConfigParser.extractDetailedParams(node.rawUri)
+      if (details.publicKey.isBlank()) return false
     }
+    return true
   }
 
   fun buildBatchProbeXrayJson(

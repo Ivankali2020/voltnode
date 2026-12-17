@@ -38,7 +38,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import com.example.domain.model.GeoRegionHelper
 import com.example.domain.model.ServerNode
 import androidx.compose.ui.graphics.Color
 import com.example.ui.theme.ElectricYellow
@@ -88,23 +87,11 @@ fun ServerDetailSheet(
           horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
           BrutalBadge(
-            text = "${GeoRegionHelper.flagEmojiFor(server.countryCode)} ${server.countryCode}",
-            backgroundColor = ElectricYellow,
-            contentColor = PureBlack,
-          )
-          BrutalBadge(
             text = server.protocol.label,
             backgroundColor = MaterialTheme.colorScheme.surfaceVariant,
             contentColor = MaterialTheme.colorScheme.onSurface,
             borderColor = MaterialTheme.colorScheme.outline,
           )
-          if (server.isCustom) {
-            BrutalBadge(
-              text = "CUSTOM",
-              backgroundColor = ElectricYellow,
-              contentColor = PureBlack,
-            )
-          }
           LatencyBadge(latencyMs = server.latencyMs)
         }
         IconButton(
@@ -135,7 +122,6 @@ fun ServerDetailSheet(
       ) {
         DetailSpecRow("HOST", "${server.host}:${server.port}")
         DetailSpecRow("RESOLVED IP", server.resolvedIp.ifBlank { "Domain Relay" })
-        DetailSpecRow("COUNTRY", "${server.countryName} (${server.regionGroup.shortCode})")
         DetailSpecRow(
           "TRANSPORT",
           "${server.transport.uppercase()} / ${server.tlsSecurity.uppercase()}",
@@ -235,7 +221,7 @@ fun ServerDetailSheet(
         },
       )
 
-      if (server.isCustom && onDeleteCustom != null) {
+      if (onDeleteCustom != null) {
         BrutalButton(
           label = "DELETE CUSTOM NODE",
           onClick = {

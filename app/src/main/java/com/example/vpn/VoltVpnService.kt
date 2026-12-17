@@ -71,7 +71,6 @@ class VoltVpnService : VpnService() {
   override fun onCreate() {
     super.onCreate()
     createNotificationChannel()
-    XrayCoreController.ensureInitialized(applicationContext)
   }
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -106,32 +105,31 @@ class VoltVpnService : VpnService() {
 
     if (server == null) {
       stopTunnelResources()
-      TunnelRuntime.update(TunnelState.Error("No live servers available. Run a sync first."))
+      TunnelRuntime.update(TunnelState.Error("No live servers available. Import a config first."))
       stopSelf()
       return
     }
 
     stopTunnelResources()
     TunnelRuntime.update(TunnelState.Connecting(server))
+    val serverLabel = server.remark.ifBlank { server.host }
     promoteForeground(
       title = "VoltNode • Connecting",
-      body = "${server.countryCode} • ${server.host}:${server.port}",
+      body = "$serverLabel • ${server.host}:${server.port}",
     )
 
     val (_, initialPing) = latencyProbe.probeSingle(server.host, server.port)
     if (initialPing <= 0) {
-      if (!server.isCustom) {
-        VoltDatabase.getInstance(applicationContext).serverDao().deleteServerById(server.id)
-      }
       val fallback = repo.getFallbackServerExcluding(server.id)
       if (depth < 3 && fallback != null && fallback.id != server.id) {
+        val fbLabel = fallback.remark.ifBlank { fallback.host }
         repo.preferences.setLastFailoverNote(
-          "Selected node timed out (-1ms). Auto-routed to ${fallback.countryCode} (${fallback.latencyMs}ms)."
+          "Selected node timed out (-1ms). Auto-routed to $fbLabel (${fallback.latencyMs}ms)."
         )
         connectTunnelLocked(fallback.id, depth + 1, autoSelecting)
         return
       } else {
-        TunnelRuntime.update(TunnelState.Error("Node ${server.host} returned -1ms and was purged."))
+        TunnelRuntime.update(TunnelState.Error("Node ${server.host} returned -1ms."))
         repo.preferences.setVpnConnectionState(connected = false, serverId = null, sinceMs = 0L)
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -142,7 +140,7 @@ class VoltVpnService : VpnService() {
     try {
       val builder =
         Builder()
-          .setSession("VoltNode (${server.countryCode} ${initialPing}ms)")
+          .setSession("VoltNode ($serverLabel ${initialPing}ms)")
           .setMtu(TUN_MTU)
           .addAddress("10.10.10.1", 30)
           .addRoute("0.0.0.0", 0)
@@ -173,8 +171,9 @@ class VoltVpnService : VpnService() {
         if (depth < 3) {
           val fallback = repo.getFallbackServerExcluding(server.id)
           if (fallback != null) {
+            val fbLabel = fallback.remark.ifBlank { fallback.host }
             repo.preferences.setLastFailoverNote(
-              "Node ${server.countryCode} core start failed ($reason). Trying ${fallback.countryCode}."
+              "Node $serverLabel core start failed ($reason). Trying $fbLabel."
             )
             connectTunnelLocked(fallback.id, depth + 1, autoSelecting)
             return
@@ -193,13 +192,11 @@ class VoltVpnService : VpnService() {
       if (realDelay <= 0) {
         if (autoSelecting && depth < 3) {
           XrayCoreController.stopXray()
-          if (!server.isCustom) {
-            VoltDatabase.getInstance(applicationContext).serverDao().deleteServerById(server.id)
-          }
           val fallback = repo.getFallbackServerExcluding(server.id)
           if (fallback != null && fallback.id != server.id) {
+            val fbLabel = fallback.remark.ifBlank { fallback.host }
             repo.preferences.setLastFailoverNote(
-              "Node ${server.countryCode} failed proxy check (${probeOutcome.errorDetail ?: "timeout"}). Trying ${fallback.countryCode}."
+              "Node $serverLabel failed proxy check (${probeOutcome.errorDetail ?: "timeout"}). Trying $fbLabel."
             )
             connectTunnelLocked(fallback.id, depth + 1, autoSelecting = true)
             return
@@ -278,7 +275,7 @@ class VoltVpnService : VpnService() {
       )
 
       promoteForeground(
-        title = "CONNECTED • ${server.countryCode} (${liveFbPing}ms)",
+        title = "CONNECTED • $serverLabel (${liveFbPing}ms)",
         body = "${server.protocol.label} • ${server.host}:${server.port}",
       )
 
@@ -312,20 +309,19 @@ class VoltVpnService : VpnService() {
                 checkedAt = System.currentTimeMillis(),
               )
             TunnelRuntime.update(current.copy(liveLatencyMs = ping))
+            val activeLabel = activeServer.remark.ifBlank { activeServer.host }
             promoteForeground(
-              title = "CONNECTED • ${activeServer.countryCode} (${ping}ms)",
+              title = "CONNECTED • $activeLabel (${ping}ms)",
               body = "${activeServer.protocol.label} • ${activeServer.host}:${activeServer.port}",
             )
           } else if (ping <= 0) {
-            // Active node dropped or lost Facebook reachability -> purge (if non-custom) and auto-failover if enabled
-            if (!activeServer.isCustom) {
-              VoltDatabase.getInstance(applicationContext).serverDao().deleteServerById(activeServer.id)
-            }
+            // Active node dropped or lost Facebook reachability -> auto-failover if enabled
             if (repo.preferences.isAutoFailoverOnce()) {
               val next = repo.getFastestServer()
               if (next != null) {
+                val nextLabel = next.remark.ifBlank { next.host }
                 repo.preferences.setLastFailoverNote(
-                  "Active node dropped (-1ms). Switched to ${next.countryCode} (${next.latencyMs}ms)."
+                  "Active node dropped (-1ms). Switched to $nextLabel (${next.latencyMs}ms)."
                 )
                 tunnelMutex.withLock {
                   connectTunnelLocked(next.id, depth = 0, autoSelecting = true)

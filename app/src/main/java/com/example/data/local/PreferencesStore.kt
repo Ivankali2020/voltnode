@@ -9,7 +9,6 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
-import com.example.domain.model.SubscriptionFeed
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -20,11 +19,7 @@ class PreferencesStore(private val context: Context) {
 
   private object Keys {
     val ACTIVE_SERVER_ID = stringPreferencesKey("active_server_id")
-    val AUTO_SYNC_15M = booleanPreferencesKey("auto_sync_15m")
     val AUTO_FAILOVER = booleanPreferencesKey("auto_failover")
-    val SELECTED_FEED = stringPreferencesKey("selected_feed")
-    val LAST_SYNC_MS = longPreferencesKey("last_sync_ms")
-    val LAST_PURGED_COUNT = intPreferencesKey("last_purged_count")
     val VPN_CONNECTED = booleanPreferencesKey("vpn_connected")
     val CONNECTED_SINCE_MS = longPreferencesKey("connected_since_ms")
     val LAST_FAILOVER_NOTE = stringPreferencesKey("last_failover_note")
@@ -36,22 +31,8 @@ class PreferencesStore(private val context: Context) {
 
   val activeServerId: Flow<String?> = context.voltDataStore.data.map { it[Keys.ACTIVE_SERVER_ID] }
 
-  val autoSync15mEnabled: Flow<Boolean> =
-    context.voltDataStore.data.map { it[Keys.AUTO_SYNC_15M] ?: true }
-
   val autoFailoverEnabled: Flow<Boolean> =
     context.voltDataStore.data.map { it[Keys.AUTO_FAILOVER] ?: true }
-
-  val selectedFeed: Flow<SubscriptionFeed> =
-    context.voltDataStore.data.map { prefs ->
-      val raw = prefs[Keys.SELECTED_FEED] ?: SubscriptionFeed.VLESS_ONLY.name
-      runCatching { SubscriptionFeed.valueOf(raw) }.getOrDefault(SubscriptionFeed.VLESS_ONLY)
-    }
-
-  val lastSyncMs: Flow<Long> = context.voltDataStore.data.map { it[Keys.LAST_SYNC_MS] ?: 0L }
-
-  val lastPurgedCount: Flow<Int> =
-    context.voltDataStore.data.map { it[Keys.LAST_PURGED_COUNT] ?: 0 }
 
   val isVpnConnected: Flow<Boolean> =
     context.voltDataStore.data.map { it[Keys.VPN_CONNECTED] ?: false }
@@ -83,8 +64,6 @@ class PreferencesStore(private val context: Context) {
 
   suspend fun isAutoFailoverOnce(): Boolean = autoFailoverEnabled.first()
 
-  suspend fun getSelectedFeedOnce(): SubscriptionFeed = selectedFeed.first()
-
   suspend fun getMaxPingMsOnce(): Int = maxPingMs.first()
 
   suspend fun isTlsFragmentEnabledOnce(): Boolean = tlsFragmentEnabled.first()
@@ -97,23 +76,8 @@ class PreferencesStore(private val context: Context) {
     }
   }
 
-  suspend fun setAutoSync15mEnabled(enabled: Boolean) {
-    context.voltDataStore.edit { it[Keys.AUTO_SYNC_15M] = enabled }
-  }
-
   suspend fun setAutoFailoverEnabled(enabled: Boolean) {
     context.voltDataStore.edit { it[Keys.AUTO_FAILOVER] = enabled }
-  }
-
-  suspend fun setSelectedFeed(feed: SubscriptionFeed) {
-    context.voltDataStore.edit { it[Keys.SELECTED_FEED] = feed.name }
-  }
-
-  suspend fun recordSyncCompleted(timestampMs: Long, purgedCount: Int) {
-    context.voltDataStore.edit {
-      it[Keys.LAST_SYNC_MS] = timestampMs
-      it[Keys.LAST_PURGED_COUNT] = purgedCount
-    }
   }
 
   suspend fun setVpnConnectionState(connected: Boolean, serverId: String?, sinceMs: Long) {

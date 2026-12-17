@@ -9,8 +9,6 @@ import com.example.data.local.VoltDatabase
 import com.example.data.remote.V2RayConfigParser
 import com.example.data.remote.XrayConfigBuilder
 import com.example.data.repository.ServerRepository
-import com.example.domain.model.GeoRegionHelper
-import com.example.domain.model.RegionGroup
 import com.example.domain.model.ServerNode
 import com.example.domain.model.V2RayProtocol
 import java.util.Base64
@@ -50,7 +48,7 @@ class V2RayPipelineTest {
     assertEquals(443, parsed[0].port)
 
     assertEquals(V2RayProtocol.VLESS, parsed[1].protocol)
-    assertEquals("US", V2RayConfigParser.extractCountryHintFromRemark(parsed[1].remark))
+    assertTrue(parsed[1].remark.contains("NewYork"))
 
     assertEquals(V2RayProtocol.TROJAN, parsed[2].protocol)
     assertEquals(8443, parsed[2].port)
@@ -60,12 +58,7 @@ class V2RayPipelineTest {
   }
 
   @Test
-  fun `maps country codes to expected regional buckets and builds valid xray json`() {
-    assertEquals(RegionGroup.EUROPE, GeoRegionHelper.regionGroupFor("DE"))
-    assertEquals(RegionGroup.EUROPE, GeoRegionHelper.regionGroupFor("UK"))
-    assertEquals(RegionGroup.AMERICAS, GeoRegionHelper.regionGroupFor("US"))
-    assertEquals(RegionGroup.ASIA_PACIFIC, GeoRegionHelper.regionGroupFor("SG"))
-
+  fun `builds valid xray json from server node`() {
     val node =
       ServerNode(
         id = "node1",
@@ -75,9 +68,6 @@ class V2RayPipelineTest {
         host = "1.2.3.4",
         port = 443,
         resolvedIp = "1.2.3.4",
-        countryCode = "SG",
-        countryName = "Singapore",
-        regionGroup = RegionGroup.ASIA_PACIFIC,
         latencyMs = 42,
         transport = "ws",
         tlsSecurity = "tls",
@@ -96,7 +86,7 @@ class V2RayPipelineTest {
   }
 
   @Test
-  fun `custom imported server survives fetched server sync replacement`() = runTest {
+  fun `custom servers persist and can be deleted cleanly`() = runTest {
     val db =
       Room.inMemoryDatabaseBuilder(
           ApplicationProvider.getApplicationContext(),
@@ -106,41 +96,36 @@ class V2RayPipelineTest {
         .build()
     try {
       val dao = db.serverDao()
-      val custom =
+      val custom1 =
         ServerNodeEntity(
           id = "custom_1",
-          rawUri = "vless://uuid@custom.example.com:443#MyCustom",
+          rawUri = "vless://uuid@custom1.example.com:443#MyCustom1",
           protocol = "VLESS",
-          remark = "MyCustom",
-          host = "custom.example.com",
+          remark = "MyCustom1",
+          host = "custom1.example.com",
           port = 443,
           resolvedIp = "1.1.1.1",
-          countryCode = "SG",
-          countryName = "Singapore",
           latencyMs = 28,
           transport = "ws",
           tlsSecurity = "tls",
-          sni = "custom.example.com",
+          sni = "custom1.example.com",
           path = "/",
           userIdOrPassword = "uuid",
           encryptionOrMethod = "none",
           lastCheckedAt = 1000L,
-          isCustom = true,
+          facebookVerified = true,
         )
-      val fetchedOld = custom.copy(id = "fetched_old", host = "old.example.com", isCustom = false)
-      val fetchedNew = custom.copy(id = "fetched_new", host = "new.example.com", isCustom = false)
+      val custom2 = custom1.copy(id = "custom_2", host = "custom2.example.com", latencyMs = 45)
 
-      dao.insertAllServers(listOf(custom, fetchedOld))
-      dao.replaceFetchedServers(fetchedNodes = listOf(fetchedNew), customNodes = listOf(custom))
-
-      val live = dao.getLiveServersOnce()
+      dao.insertAllServers(listOf(custom1, custom2))
+      val live = dao.observeLiveServers().first()
       assertEquals(2, live.size)
-      assertTrue(live.any { it.id == "custom_1" && it.isCustom })
-      assertTrue(live.any { it.id == "fetched_new" && !it.isCustom })
-      assertFalse(live.any { it.id == "fetched_old" })
+      assertEquals("custom_1", dao.getFastestFacebookServerOnce()?.id)
 
       dao.deleteServerById("custom_1")
-      assertEquals(1, dao.getLiveServersOnce().size)
+      val remaining = dao.observeLiveServers().first()
+      assertEquals(1, remaining.size)
+      assertEquals("custom_2", remaining.first().id)
     } finally {
       db.close()
     }
@@ -161,9 +146,6 @@ class V2RayPipelineTest {
         host = parsedReality.host,
         port = parsedReality.port,
         resolvedIp = "1.1.1.1",
-        countryCode = "DE",
-        countryName = "Germany",
-        regionGroup = RegionGroup.EUROPE,
         latencyMs = 35,
         transport = parsedReality.transport,
         tlsSecurity = parsedReality.tlsSecurity,
@@ -388,9 +370,6 @@ class V2RayPipelineTest {
         host = "162.159.135.42",
         port = 443,
         resolvedIp = "162.159.135.42",
-        countryCode = "SG",
-        countryName = "Singapore",
-        regionGroup = RegionGroup.ASIA_PACIFIC,
         latencyMs = 56,
         transport = "ws",
         tlsSecurity = "tls",
@@ -472,11 +451,6 @@ class V2RayPipelineTest {
     assertTrue(XrayConfigBuilder.antiDpiScore(trojanCfg) > XrayConfigBuilder.antiDpiScore(plainSsCfg))
     assertEquals(0, XrayConfigBuilder.antiDpiScore(plainSsCfg))
 
-    assertEquals(
-      "Splitted-By-Protocol/vless.txt",
-      com.example.domain.model.SubscriptionFeed.VLESS_ONLY.path,
-    )
-
     // IP literal host with blank sni/host should omit serverName instead of sending raw IP SNI
     val ipTlsUri = "vless://11111111-1111-1111-1111-111111111111@162.159.135.42:443?security=tls&type=tcp#IPTLS"
     val parsedIpTls = V2RayConfigParser.parseSingleUri(ipTlsUri)!!
@@ -502,4 +476,199 @@ class V2RayPipelineTest {
     assertEquals("198.51.100.1", sampled.first().host)
     assertEquals("198.51.100.16", sampled.last().host)
   }
+
+  @Test
+  fun `parseSubscriptionDetailed removes duplicates and invalid configs`() {
+    val valid1 =
+      "vless://11111111-1111-1111-1111-111111111111@sg1.example.com:443?type=ws&security=tls&sni=sg1.example.com#SG-One"
+    val dupRemark =
+      "vless://11111111-1111-1111-1111-111111111111@SG1.EXAMPLE.COM:443?type=ws&security=tls&sni=sg1.example.com#SG-Duplicate"
+    val invalidBlankUser = "vless://@bad1.example.com:443#BadUser"
+    val invalidRealityNoPbk =
+      "vless://22222222-2222-2222-2222-222222222222@bad2.example.com:443?security=reality&sni=www.cloudflare.com#MissingPbk"
+    val invalidVmessBlankId =
+      "vmess://" +
+        Base64.getEncoder()
+          .encodeToString("""{"v":"2","ps":"BadVmess","add":"bad3.example.com","port":"443","id":""}""".toByteArray())
+    val valid2 =
+      "trojan://pass123@de1.example.com:443?security=tls&sni=de1.example.com#DE-Valid"
+
+    val payload =
+      listOf(valid1, dupRemark, invalidBlankUser, invalidRealityNoPbk, invalidVmessBlankId, valid2)
+        .joinToString("\n")
+    val result = V2RayConfigParser.parseSubscriptionDetailed(payload, maxConfigs = 50)
+
+    assertEquals(2, result.configs.size)
+    assertEquals(1, result.duplicateRemovedCount)
+    assertEquals(3, result.invalidRemovedCount)
+    assertEquals(listOf("sg1.example.com", "de1.example.com"), result.configs.map { it.host })
+  }
+
+  @Test
+  fun `recheckLivePool and custom import keep valid old configs and remove duplicate or invalid servers`() = runTest {
+    val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+    val db =
+      Room.inMemoryDatabaseBuilder(context, VoltDatabase::class.java)
+        .allowMainThreadQueries()
+        .build()
+    try {
+      val dao = db.serverDao()
+      val prefs = PreferencesStore(context)
+
+      // 1. Old valid server (still alive) -> MUST BE KEPT
+      val oldUsefulUri =
+        "vless://11111111-1111-1111-1111-111111111111@old-useful.example.com:443?type=ws&security=tls&sni=old-useful.example.com#SG-OldUseful"
+      val oldUsefulParsed = V2RayConfigParser.parseSingleUri(oldUsefulUri)!!
+      val oldUsefulEntity =
+        ServerNodeEntity(
+          id = oldUsefulParsed.id,
+          rawUri = oldUsefulUri,
+          protocol = "VLESS",
+          remark = "SG-OldUseful",
+          host = oldUsefulParsed.host,
+          port = 443,
+          resolvedIp = "1.1.1.1",
+          countryCode = "SG",
+          countryName = "Singapore",
+          latencyMs = 95,
+          transport = "ws",
+          tlsSecurity = "tls",
+          sni = oldUsefulParsed.sni,
+          path = "/",
+          userIdOrPassword = oldUsefulParsed.userIdOrPassword,
+          encryptionOrMethod = "none",
+          lastCheckedAt = 1000L,
+          isCustom = false,
+          facebookVerified = true,
+        )
+
+      // 2. Old dead server (fails probe) -> MUST BE REMOVED
+      val oldDeadUri =
+        "vless://22222222-2222-2222-2222-222222222222@old-dead.example.com:443?type=ws&security=tls&sni=old-dead.example.com#OldDead"
+      val oldDeadParsed = V2RayConfigParser.parseSingleUri(oldDeadUri)!!
+      val oldDeadEntity =
+        oldUsefulEntity.copy(
+          id = oldDeadParsed.id,
+          rawUri = oldDeadUri,
+          remark = "OldDead",
+          host = "old-dead.example.com",
+          userIdOrPassword = oldDeadParsed.userIdOrPassword,
+        )
+
+      // 3. Old structurally invalid entity (corrupt URI / blank secret) -> MUST BE REMOVED
+      val oldInvalidEntity =
+        oldUsefulEntity.copy(
+          id = "corrupt_old_id",
+          rawUri = "vless://@corrupt.example.com:443#Corrupt",
+          remark = "Corrupt",
+          host = "corrupt.example.com",
+          userIdOrPassword = "",
+        )
+
+      // 4. Old custom server -> MUST BE KEPT ONCE with isCustom = true
+      val sharedCustomUri =
+        "vless://33333333-3333-3333-3333-333333333333@shared-custom.example.com:443?type=ws&security=tls&sni=shared-custom.example.com#MyCustom"
+      val sharedCustomParsed = V2RayConfigParser.parseSingleUri(sharedCustomUri)!!
+      val sharedCustomEntity =
+        oldUsefulEntity.copy(
+          id = sharedCustomParsed.id,
+          rawUri = sharedCustomUri,
+          remark = "MyCustom",
+          host = "shared-custom.example.com",
+          userIdOrPassword = sharedCustomParsed.userIdOrPassword,
+          isCustom = true,
+        )
+
+      // 5. Duplicate row in DB with different id but identical endpoint -> MUST BE REMOVED
+      val oldDupDbEntity =
+        oldUsefulEntity.copy(
+          id = "dup_db_row_id",
+          latencyMs = 250,
+        )
+
+      dao.insertAllServers(
+        listOf(oldUsefulEntity, oldDeadEntity, oldInvalidEntity, sharedCustomEntity, oldDupDbEntity)
+      )
+
+      val newLiveUri =
+        "vless://44444444-4444-4444-4444-444444444444@new-live.example.com:443?type=ws&security=tls&sni=new-live.example.com#JP-NewLive"
+      val newLiveDupUri =
+        "vless://44444444-4444-4444-4444-444444444444@new-live.example.com:443?type=ws&security=tls&sni=new-live.example.com#JP-NewLive-Dup"
+      val sharedInImportUri =
+        "vless://33333333-3333-3333-3333-333333333333@shared-custom.example.com:443?type=ws&security=tls&sni=shared-custom.example.com#ImportCopy"
+      val invalidInImportUri = "vless://@broken-import.example.com:443#Broken"
+
+      val fakeFetcher =
+        object : com.example.data.remote.ConfigFetcher() {
+          override suspend fun fetchRawUrl(url: String): String =
+            listOf(sharedInImportUri, newLiveUri, newLiveDupUri, invalidInImportUri).joinToString("\n")
+        }
+
+      val fakeLatencyProbe =
+        object : com.example.data.remote.LatencyProbe() {
+          override suspend fun probeSingle(host: String, port: Int): Pair<String, Int> =
+            when (host) {
+              "old-dead.example.com" -> "" to -1
+              else -> "1.1.1.1" to 40
+            }
+
+          override suspend fun probeBatch(
+            configs: List<com.example.domain.model.ParsedV2RayConfig>,
+            onProgress: (com.example.data.remote.ProbeProgress) -> Unit,
+          ): List<com.example.data.remote.ProbeResult> =
+            configs.map { cfg ->
+              val ping = if (cfg.host == "old-dead.example.com") -1 else 40
+              com.example.data.remote.ProbeResult(cfg, if (ping > 0) "1.1.1.1" else "", ping)
+            }
+        }
+
+      val probedNodes = mutableListOf<String>()
+      val repo =
+        ServerRepository(
+          serverDao = dao,
+          preferences = prefs,
+          configFetcher = fakeFetcher,
+          latencyProbe = fakeLatencyProbe,
+          facebookBatchProbe = { nodes, onNodeDone ->
+            nodes.associate { n ->
+              probedNodes.add(n.host)
+              val fbMs =
+                when (n.host) {
+                  "old-useful.example.com" -> 65
+                  "shared-custom.example.com" -> 55
+                  "new-live.example.com" -> 45
+                  else -> -1
+                }
+              onNodeDone(n, fbMs)
+              n.id to fbMs
+            }
+          },
+        )
+
+      val outcome = repo.recheckLivePool()
+      val afterRecheck = dao.getAllServersOnce()
+
+      assertEquals(2, afterRecheck.size)
+      assertTrue(afterRecheck.any { it.host == "old-useful.example.com" && it.latencyMs == 65 })
+      assertTrue(afterRecheck.any { it.host == "shared-custom.example.com" })
+      assertFalse(afterRecheck.any { it.host == "old-dead.example.com" })
+      assertFalse(afterRecheck.any { it.id == "corrupt_old_id" })
+      assertFalse(afterRecheck.any { it.id == "dup_db_row_id" })
+      assertEquals(1, probedNodes.count { it == "shared-custom.example.com" })
+      assertEquals(2, outcome.retainedOldCount)
+      assertEquals(1, outcome.removedDuplicateCount)
+      assertEquals(1, outcome.removedInvalidCount)
+
+      val importOutcome = repo.importCustomConfigs("https://user-sub.example.com/list.txt")
+      val afterImport = dao.getAllServersOnce()
+      assertEquals(2, importOutcome.parsedCount)
+      assertEquals(3, afterImport.size)
+      assertTrue(afterImport.any { it.host == "old-useful.example.com" })
+      assertTrue(afterImport.any { it.host == "new-live.example.com" && it.latencyMs == 45 })
+      assertEquals(1, afterImport.count { it.host == "shared-custom.example.com" })
+    } finally {
+      db.close()
+    }
+  }
 }
+

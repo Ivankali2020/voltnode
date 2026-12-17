@@ -2,7 +2,6 @@ package com.example.data.local
 
 import androidx.room.Entity
 import androidx.room.PrimaryKey
-import com.example.domain.model.GeoRegionHelper
 import com.example.domain.model.ServerNode
 import com.example.domain.model.V2RayProtocol
 
@@ -15,8 +14,8 @@ data class ServerNodeEntity(
   val host: String,
   val port: Int,
   val resolvedIp: String,
-  val countryCode: String,
-  val countryName: String,
+  val countryCode: String = "",
+  val countryName: String = "",
   val latencyMs: Int,
   val transport: String,
   val tlsSecurity: String,
@@ -25,13 +24,12 @@ data class ServerNodeEntity(
   val userIdOrPassword: String,
   val encryptionOrMethod: String,
   val lastCheckedAt: Long,
-  val isCustom: Boolean = false,
+  val isCustom: Boolean = true,
   val facebookVerified: Boolean = false,
 ) {
   fun toDomain(): ServerNode {
     val proto =
       runCatching { V2RayProtocol.valueOf(protocol) }.getOrDefault(V2RayProtocol.VLESS)
-    val normCode = GeoRegionHelper.normalizeCountryCode(countryCode)
     return ServerNode(
       id = id,
       rawUri = rawUri,
@@ -40,9 +38,6 @@ data class ServerNodeEntity(
       host = host,
       port = port,
       resolvedIp = resolvedIp,
-      countryCode = normCode,
-      countryName = countryName,
-      regionGroup = GeoRegionHelper.regionGroupFor(normCode),
       latencyMs = latencyMs,
       transport = transport,
       tlsSecurity = tlsSecurity,
@@ -51,7 +46,6 @@ data class ServerNodeEntity(
       userIdOrPassword = userIdOrPassword,
       encryptionOrMethod = encryptionOrMethod,
       lastCheckedAt = lastCheckedAt,
-      isCustom = isCustom,
       facebookVerified = facebookVerified,
     )
   }
@@ -66,8 +60,8 @@ data class ServerNodeEntity(
         host = node.host,
         port = node.port,
         resolvedIp = node.resolvedIp,
-        countryCode = node.countryCode,
-        countryName = node.countryName,
+        countryCode = "",
+        countryName = "",
         latencyMs = node.latencyMs,
         transport = node.transport,
         tlsSecurity = node.tlsSecurity,
@@ -76,7 +70,7 @@ data class ServerNodeEntity(
         userIdOrPassword = node.userIdOrPassword,
         encryptionOrMethod = node.encryptionOrMethod,
         lastCheckedAt = node.lastCheckedAt,
-        isCustom = node.isCustom,
+        isCustom = true,
         facebookVerified = node.facebookVerified,
       )
   }

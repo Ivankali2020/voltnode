@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -30,7 +31,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.data.local.SyncLogEntity
-import com.example.domain.model.SubscriptionFeed
 import com.example.ui.MainUiState
 import com.example.ui.SyncBannerState
 import com.example.ui.components.BrutalBadge
@@ -49,13 +49,12 @@ import java.util.Locale
 @Composable
 fun SyncAndRulesScreen(
   uiState: MainUiState,
-  onToggleAutoSync15m: (Boolean) -> Unit,
   onToggleAutoFailover: (Boolean) -> Unit,
   onToggleDarkTheme: (Boolean) -> Unit,
   onToggleTlsFragment: (Boolean) -> Unit,
   onToggleAntiDpiOnly: (Boolean) -> Unit,
-  onSelectFeed: (SubscriptionFeed) -> Unit,
-  onTriggerFullSync: () -> Unit,
+  onReprobePool: () -> Unit,
+  onOpenCustomImport: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
   val brutal = LocalBrutalPalette.current
@@ -68,12 +67,12 @@ fun SyncAndRulesScreen(
     item(key = "sync_header") {
       Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text(
-          text = "15M SYNC & THEME",
+          text = "RULES & THEME",
           style = MaterialTheme.typography.headlineMedium,
           color = brutal.accentText,
         )
         Text(
-          text = "SOURCE: github.com/barry-far/V2ray-Config",
+          text = "LOCAL VALIDATION • ANTI-DPI ENGINE",
           style = MaterialTheme.typography.labelSmall,
           fontFamily = JetBrainsMonoFamily,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -96,14 +95,6 @@ fun SyncAndRulesScreen(
             checked = uiState.isDarkTheme,
             onCheckedChange = onToggleDarkTheme,
             testTag = "toggle_dark_theme",
-          )
-
-          BrutalToggleRow(
-            title = "15-Minute Auto-Sync",
-            subtitle = "WorkManager fetches fresh configs, checks TCP ping, and deletes -1ms nodes.",
-            checked = uiState.autoSync15mEnabled,
-            onCheckedChange = onToggleAutoSync15m,
-            testTag = "toggle_auto_sync_15m",
           )
 
           BrutalToggleRow(
@@ -133,16 +124,18 @@ fun SyncAndRulesScreen(
             testTag = "toggle_anti_dpi_only",
           )
 
+          val hasAnyServers =
+            uiState.allServers.isNotEmpty() || uiState.totalFacebookVerifiedCount > 0
           BrutalButton(
-            label = "RUN FULL SYNC & BENCHMARK NOW",
-            onClick = onTriggerFullSync,
-            enabled = uiState.syncState !is SyncBannerState.Running,
+            label = "RE-PROBE ALL SERVERS NOW",
+            onClick = onReprobePool,
+            enabled = uiState.syncState !is SyncBannerState.Running && hasAnyServers,
             fillWidth = true,
             backgroundColor = ElectricYellow,
             contentColor = PureBlack,
             borderColor = brutal.cardBorder,
             shadowColor = brutal.hardShadow,
-            modifier = Modifier.fillMaxWidth().testTag("settings_full_sync_button"),
+            modifier = Modifier.fillMaxWidth().testTag("settings_reprobe_button"),
             leadingIcon = {
               Icon(
                 imageVector = Icons.Default.Refresh,
@@ -151,67 +144,31 @@ fun SyncAndRulesScreen(
               )
             },
           )
-        }
-      }
-    }
 
-    item(key = "feed_selector_header") {
-      Text(
-        text = "BARRY-FAR SUBSCRIPTION FEED",
-        style = MaterialTheme.typography.titleMedium,
-        color = MaterialTheme.colorScheme.onBackground,
-      )
-    }
-
-    items(SubscriptionFeed.entries, key = { it.name }) { feed ->
-      val selected = uiState.selectedFeed == feed
-        BrutalCard(
-          backgroundColor = if (selected) ElectricYellow else MaterialTheme.colorScheme.surface,
-          borderColor = if (selected) PureBlack else brutal.cardBorder,
-          shadowColor = brutal.hardShadow,
-          onClick = { onSelectFeed(feed) },
-          modifier = Modifier.testTag("feed_option_${feed.name.lowercase()}"),
-          contentPadding = PaddingValues(12.dp),
-        ) {
-        Row(
-          modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.SpaceBetween,
-          verticalAlignment = Alignment.CenterVertically,
-        ) {
-          Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(
-              text = feed.label.uppercase(),
-              style = MaterialTheme.typography.titleMedium,
-              color = if (selected) PureBlack else MaterialTheme.colorScheme.onSurface,
-            )
-            Text(
-              text = feed.description,
-              style = MaterialTheme.typography.bodyLarge,
-              color =
-                if (selected) PureBlack.copy(alpha = 0.78f)
-                else MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Text(
-              text = feed.path,
-              style = MaterialTheme.typography.labelSmall,
-              fontFamily = JetBrainsMonoFamily,
-              color = if (selected) PureBlack else brutal.accentText,
-            )
-          }
-          if (selected) {
-            BrutalBadge(
-              text = "ACTIVE",
-              backgroundColor = PureBlack,
-              contentColor = ElectricYellow,
-            )
-          }
+          BrutalButton(
+            label = "IMPORT CUSTOM CONFIG / QR",
+            onClick = onOpenCustomImport,
+            fillWidth = true,
+            backgroundColor = MaterialTheme.colorScheme.surfaceVariant,
+            contentColor = MaterialTheme.colorScheme.onSurface,
+            borderColor = brutal.cardBorder,
+            shadowColor = brutal.hardShadow,
+            modifier = Modifier.fillMaxWidth().testTag("settings_import_custom_button"),
+            leadingIcon = {
+              Icon(
+                imageVector = Icons.Default.QrCodeScanner,
+                contentDescription = null,
+                tint = brutal.accentText,
+              )
+            },
+          )
         }
       }
     }
 
     item(key = "audit_log_header") {
       Text(
-        text = "SYNC & PURGE AUDIT LOG",
+        text = "PROBE & PURGE AUDIT LOG",
         style = MaterialTheme.typography.titleMedium,
         color = MaterialTheme.colorScheme.onBackground,
       )
@@ -225,7 +182,7 @@ fun SyncAndRulesScreen(
           shadowColor = brutal.hardShadow,
         ) {
           Text(
-            text = "No sync history recorded yet. Trigger a sync to inspect -1ms purge telemetry.",
+            text = "No probe history recorded yet. Import or re-probe servers to inspect dead and duplicate purge telemetry.",
             style = MaterialTheme.typography.bodyLarge,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )

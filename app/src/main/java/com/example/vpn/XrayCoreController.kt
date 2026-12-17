@@ -83,6 +83,7 @@ object XrayCoreController {
   fun clearProtectCallback() {
     val passthrough = DialerController { _ -> true }
     activeDialerController = passthrough
+    if (!seqInitialized) return
     runCatching {
       LibXray.registerDialerController(passthrough)
       LibXray.registerListenerController(passthrough)
@@ -373,6 +374,7 @@ object XrayCoreController {
   }
 
   private fun stopXrayInternal() {
+    if (!seqInitialized) return
     runCatching {
       if (LibXray.getXrayState()) {
         LibXray.stopXray()

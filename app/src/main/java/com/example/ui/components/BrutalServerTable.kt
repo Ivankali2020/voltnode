@@ -39,7 +39,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.example.domain.model.GeoRegionHelper
 import com.example.domain.model.ServerNode
 import com.example.ui.ServerSortColumn
 import com.example.ui.theme.ElectricYellow
@@ -88,15 +87,6 @@ fun BrutalServerTable(
             .background(ElectricYellow),
         verticalAlignment = Alignment.CenterVertically,
       ) {
-        TableHeaderCell(
-          title = "REG",
-          column = ServerSortColumn.REGION,
-          activeColumn = sortColumn,
-          ascending = sortAscending,
-          onClick = { onToggleSort(ServerSortColumn.REGION) },
-          modifier = Modifier.width(64.dp).testTag("table_sort_region"),
-        )
-        VerticalDivider(thickness = 1.5.dp, color = PureBlack, modifier = Modifier.fillMaxHeight())
         TableHeaderCell(
           title = "PROTO",
           column = ServerSortColumn.PROTOCOL,
@@ -194,26 +184,6 @@ private fun BrutalServerTableRow(
           .testTag("table_row_${node.id.take(8)}"),
       verticalAlignment = Alignment.CenterVertically,
     ) {
-      Row(
-        modifier = Modifier.width(64.dp).padding(horizontal = 6.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
-      ) {
-        Text(
-          text = GeoRegionHelper.flagEmojiFor(node.countryCode),
-          style = MaterialTheme.typography.bodyLarge,
-        )
-        Text(
-          text = node.countryCode,
-          style = MaterialTheme.typography.labelMedium,
-          fontFamily = JetBrainsMonoFamily,
-          fontWeight = FontWeight.Bold,
-          color = rowInk,
-          maxLines = 1,
-        )
-      }
-      VerticalDivider(thickness = 1.dp, color = cellDivider, modifier = Modifier.fillMaxHeight())
-
       Box(
         modifier = Modifier.width(66.dp).padding(horizontal = 6.dp, vertical = 10.dp),
         contentAlignment = Alignment.CenterStart,
@@ -234,7 +204,7 @@ private fun BrutalServerTableRow(
         verticalArrangement = Arrangement.spacedBy(2.dp),
       ) {
         Text(
-          text = if (node.isCustom) "[CUSTOM] ${node.remark}" else node.remark,
+          text = node.remark,
           style = MaterialTheme.typography.labelMedium,
           fontWeight = FontWeight.Bold,
           color = rowInk,

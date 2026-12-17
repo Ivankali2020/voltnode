@@ -7,16 +7,13 @@ import com.example.data.local.ServerNodeEntity
 import com.example.data.local.SyncLogEntity
 import com.example.data.local.VoltDatabase
 import com.example.data.remote.ConfigFetcher
-import com.example.data.remote.GeoIpResolver
 import com.example.data.remote.LatencyProbe
 import com.example.data.remote.ProbeProgress
 import com.example.data.remote.ProbeResult
 import com.example.data.remote.V2RayConfigParser
 import com.example.data.remote.XrayConfigBuilder
-import com.example.domain.model.GeoRegionHelper
 import com.example.domain.model.ParsedV2RayConfig
 import com.example.domain.model.ServerNode
-import com.example.domain.model.SubscriptionFeed
 import com.example.vpn.TunnelRuntime
 import com.example.vpn.TunnelState
 import com.example.vpn.XrayCoreController
@@ -38,6 +35,9 @@ data class SyncOutcome(
   val activeServerStillHealthy: Boolean,
   val fastestServer: ServerNode?,
   val durationMs: Long,
+  val retainedOldCount: Int = 0,
+  val removedDuplicateCount: Int = 0,
+  val removedInvalidCount: Int = 0,
 )
 
 data class CustomImportOutcome(
@@ -52,7 +52,6 @@ class ServerRepository(
   val preferences: PreferencesStore,
   private val configFetcher: ConfigFetcher = ConfigFetcher(),
   private val latencyProbe: LatencyProbe = LatencyProbe(),
-  private val geoIpResolver: GeoIpResolver = GeoIpResolver(),
   private val facebookProxyProbe: suspend (ServerNode) -> Int = { node -> node.latencyMs },
   private val facebookBatchProbe:
     (suspend (nodes: List<ServerNode>, onNodeDone: suspend (ServerNode, Int) -> Unit) -> Map<String, Int>)? =
@@ -85,6 +84,10 @@ class ServerRepository(
   }
 
   suspend fun pingAndRefreshServer(server: ServerNode): Int {
+    if (!XrayConfigBuilder.isProbeableConfig(server)) {
+      serverDao.deleteServerById(server.id)
+      return -1
+    }
     val (ip, tcpPing) = latencyProbe.probeSingle(server.host, server.port)
     if (tcpPing <= 0) {
       serverDao.deleteServerById(server.id)
@@ -126,14 +129,16 @@ class ServerRepository(
         rawPayload
       }
 
-    val parsedConfigs = V2RayConfigParser.parseSubscriptionPayload(effectivePayload, maxConfigs = 150)
+    val parseResult = V2RayConfigParser.parseSubscriptionDetailed(effectivePayload, maxConfigs = 150)
+    val parsedConfigs = parseResult.configs
     if (parsedConfigs.isEmpty()) {
       throw IllegalArgumentException(
         "No valid vmess://, vless://, trojan://, or ss:// config found."
       )
     }
 
-    val tcpResults = latencyProbe.probeBatch(parsedConfigs)
+    val candidatePool = selectAntiDpiPool(parsedConfigs, preferences.isAntiDpiOnlyOnce())
+    val tcpResults = latencyProbe.probeBatch(candidatePool)
     val tcpAlive =
       tcpResults
         .filter { it.isAlive }
@@ -157,19 +162,12 @@ class ServerRepository(
       )
     }
 
-    val resolvedIps = fbAlive.map { it.first.resolvedIp }.filter { it.isNotBlank() }.distinct()
-    val ipToCountry = geoIpResolver.resolveCountries(resolvedIps)
     val now = System.currentTimeMillis()
     val maxAllowed = preferences.getMaxPingMsOnce()
 
     val entities =
       fbAlive.map { (tcpResult, fbMs) ->
         val cfg = tcpResult.config
-        val geoCode =
-          ipToCountry[tcpResult.resolvedIp]
-            ?: V2RayConfigParser.extractCountryHintFromRemark(cfg.remark)
-        val normCode = GeoRegionHelper.normalizeCountryCode(geoCode)
-        val countryName = GeoRegionHelper.countryNameFor(normCode)
 
         ServerNodeEntity(
           id = cfg.id,
@@ -179,8 +177,6 @@ class ServerRepository(
           host = cfg.host,
           port = cfg.port,
           resolvedIp = tcpResult.resolvedIp,
-          countryCode = normCode,
-          countryName = countryName,
           latencyMs = fbMs,
           transport = cfg.transport,
           tlsSecurity = cfg.tlsSecurity,
@@ -194,6 +190,15 @@ class ServerRepository(
         )
       }
 
+    // Remove any pre-existing non-custom/duplicate row matching the imported dedupKey
+    val importedKeys = entities.map { dedupKeyOf(it) }.toSet()
+    val importedIds = entities.map { it.id }.toSet()
+    val existingDuplicates =
+      serverDao.getAllServersOnce().filter { existing ->
+        existing.id !in importedIds && dedupKeyOf(existing) in importedKeys
+      }
+    existingDuplicates.forEach { dup -> serverDao.deleteServerById(dup.id) }
+
     serverDao.insertAllServers(entities)
     val slowCount =
       if (maxAllowed > 0) entities.count { it.latencyMs >= maxAllowed } else 0
@@ -205,11 +210,11 @@ class ServerRepository(
         feedName = "QR / CLIPBOARD",
         fetchedCount = parsedConfigs.size,
         liveCount = entities.size - slowCount,
-        purgedCount = deadCount,
+        purgedCount = deadCount + parseResult.invalidRemovedCount,
         durationMs = duration,
         triggeredBy = "CUSTOM_IMPORT",
         statusMessage =
-          "Verified ${entities.size} Facebook node(s) • Rejected $deadCount failed",
+          "Verified ${entities.size} Facebook node(s) • Rejected $deadCount failed, ${parseResult.duplicateRemovedCount} dup",
       )
     )
     pruneExpiredAuditLogs(now)
@@ -227,7 +232,7 @@ class ServerRepository(
     onStageChange: (String) -> Unit = {},
   ): SyncOutcome {
     val startMs = System.currentTimeMillis()
-    val existing = serverDao.getLiveServersOnce()
+    val existing = serverDao.getAllServersOnce()
     if (existing.isEmpty()) {
       return SyncOutcome(0, 0, 0, activeServerStillHealthy = true, fastestServer = null, durationMs = 0)
     }
@@ -236,9 +241,35 @@ class ServerRepository(
     val isConnected = preferences.isVpnConnectedOnce()
     val maxGoodPing = preferences.getMaxPingMsOnce()
 
+    val validById = LinkedHashMap<String, ServerNodeEntity>()
+    val seenDedupKeys = HashSet<String>()
+    val parsedToProbe = ArrayList<ParsedV2RayConfig>()
+    var removedInvalid = 0
+    var removedDuplicate = 0
+
+    val prioritizedExisting =
+      existing.sortedBy { if (it.latencyMs > 0) it.latencyMs else Int.MAX_VALUE }
+    for (entity in prioritizedExisting) {
+      val parsed = V2RayConfigParser.parseSingleUri(entity.rawUri)
+      if (
+        parsed == null ||
+          !V2RayConfigParser.isValidParsedConfig(parsed) ||
+          !XrayConfigBuilder.isProbeableConfig(entity.toDomain())
+      ) {
+        removedInvalid++
+        continue
+      }
+      val key = V2RayConfigParser.dedupKey(parsed)
+      if (!validById.containsKey(entity.id) && seenDedupKeys.add(key)) {
+        validById[entity.id] = entity
+        parsedToProbe.add(parsed)
+      } else {
+        removedDuplicate++
+      }
+    }
+
     onStageChange("TCP PRE-SCREEN")
-    val parsedList = existing.mapNotNull { V2RayConfigParser.parseSingleUri(it.rawUri) }
-    val tcpResults = latencyProbe.probeBatch(parsedList)
+    val tcpResults = latencyProbe.probeBatch(parsedToProbe)
     val tcpAlive = tcpResults.filter { it.isAlive }.sortedBy { it.latencyMs }
 
     onStageChange(
@@ -248,11 +279,9 @@ class ServerRepository(
     val now = System.currentTimeMillis()
 
     val survivingMap = HashMap<String, ServerNodeEntity>()
-    val existingById = existing.associateBy { it.id }
-
     for ((tcpRes, fbMs) in fbResults) {
       if (fbMs > 0) {
-        val prev = existingById[tcpRes.config.id]
+        val prev = validById[tcpRes.config.id]
         if (prev != null) {
           survivingMap[prev.id] =
             prev.copy(
@@ -270,26 +299,29 @@ class ServerRepository(
 
     val underLimit =
       if (maxGoodPing > 0) liveEntities.filter { it.latencyMs < maxGoodPing } else liveEntities
-    val purgedCount = (existing.size - underLimit.size).coerceAtLeast(0)
+    val deadCount = (validById.size - liveEntities.size).coerceAtLeast(0)
+    val purgedCount = (existing.size - underLimit.size - removedDuplicate).coerceAtLeast(0)
     val activeNode = activeId?.let { survivingMap[it] }
     val activeHealthy =
       if (!isConnected || activeId == null) true
       else activeNode != null && (maxGoodPing <= 0 || activeNode.latencyMs < maxGoodPing)
     val duration = System.currentTimeMillis() - startMs
 
-    preferences.recordSyncCompleted(now, purgedCount)
     serverDao.insertSyncLog(
       SyncLogEntity(
         timestamp = now,
-        feedName = "FB RE-PROBE",
+        feedName = "LOCAL POOL",
         fetchedCount = existing.size,
         liveCount = underLimit.size,
         purgedCount = purgedCount,
         durationMs = duration,
         triggeredBy = "PING_SWEEP",
         statusMessage =
-          if (maxGoodPing > 0) "Facebook OK: ${underLimit.size} (<${maxGoodPing}ms) • Purged $purgedCount"
-          else "Facebook OK: ${underLimit.size} • Purged $purgedCount",
+          buildString {
+            append("Facebook OK: ${underLimit.size}")
+            if (maxGoodPing > 0) append(" (<${maxGoodPing}ms)")
+            append(" • Removed $removedDuplicate dup, $removedInvalid invalid, $deadCount dead")
+          },
       )
     )
     pruneExpiredAuditLogs(now)
@@ -301,204 +333,23 @@ class ServerRepository(
       activeServerStillHealthy = activeHealthy,
       fastestServer = underLimit.firstOrNull()?.toDomain(),
       durationMs = duration,
+      retainedOldCount = underLimit.size,
+      removedDuplicateCount = removedDuplicate,
+      removedInvalidCount = removedInvalid,
     )
   }
 
-  suspend fun syncAndBenchmark(
-    triggeredBy: String = "MANUAL",
-    feedOverride: SubscriptionFeed? = null,
-    onStageChange: (String) -> Unit = {},
-    onProgress: (ProbeProgress) -> Unit = {},
-  ): SyncOutcome {
-    val startMs = System.currentTimeMillis()
-    val feed = feedOverride ?: preferences.getSelectedFeedOnce()
-    val maxGoodPing = preferences.getMaxPingMsOnce()
-    val antiDpiOnly = preferences.isAntiDpiOnlyOnce()
-
-    val activeId = preferences.getActiveServerIdOnce()
-    val isConnected = preferences.isVpnConnectedOnce()
-    val activeExisting = if (isConnected && activeId != null) serverDao.getServerById(activeId) else null
-
-    onStageChange("FETCHING ${feed.path.uppercase()}")
-    val rawPayload = configFetcher.fetchRawSubscription(feed)
-
-    onStageChange("PARSING V2RAY URIS")
-    val parsedPrimary = V2RayConfigParser.parseSubscriptionPayload(rawPayload, maxConfigs = 900)
-    if (parsedPrimary.isEmpty()) {
-      throw IllegalStateException("No valid V2Ray configs found in ${feed.label}")
-    }
-    var parsedCount = parsedPrimary.size
-
-    // Check active server health independently via Facebook through Xray
-    var activeHealthy = true
-    var updatedActiveEntity: ServerNodeEntity? = null
-    if (activeExisting != null) {
-      val (ip, activeTcp) = latencyProbe.probeSingle(activeExisting.host, activeExisting.port)
-      val activeFbMs =
-        if (activeTcp > 0) {
-          facebookProxyProbe(
-            activeExisting.toDomain().copy(resolvedIp = ip.ifBlank { activeExisting.resolvedIp })
-          )
-        } else {
-          -1
-        }
-      if (activeFbMs > 0) {
-        activeHealthy = maxGoodPing <= 0 || activeFbMs < maxGoodPing
-        updatedActiveEntity =
-          activeExisting.copy(
-            resolvedIp = ip.ifBlank { activeExisting.resolvedIp },
-            latencyMs = activeFbMs,
-            lastCheckedAt = System.currentTimeMillis(),
-            facebookVerified = true,
-          )
-      } else {
-        activeHealthy = false
-      }
-    }
-
-    val primaryPool = selectAntiDpiPool(parsedPrimary, antiDpiOnly)
-    onStageChange("TCP PRE-SCREEN")
-    val tcpResults = latencyProbe.probeBatch(primaryPool)
-    val tcpCandidates = sortCandidatesForAntiDpi(tcpResults).take(MAX_XRAY_VERIFY_CANDIDATES)
-
-    onStageChange(
-      if (maxGoodPing > 0) "TESTING FACEBOOK <${maxGoodPing}MS" else "TESTING FACEBOOK ACCESS"
+  private fun dedupKeyOf(entity: ServerNodeEntity): String =
+    V2RayConfigParser.dedupKey(
+      protocol = entity.protocol,
+      host = entity.host,
+      port = entity.port,
+      userIdOrPassword = entity.userIdOrPassword,
+      transport = entity.transport,
+      tlsSecurity = entity.tlsSecurity,
+      sni = entity.sni,
+      path = entity.path,
     )
-    var fbVerified =
-      probeFacebookBatch(tcpCandidates, maxGoodPingMs = maxGoodPing, onProgress = onProgress)
-        .filter { it.second > 0 }
-
-    if (
-      fbVerified.isEmpty() &&
-        (feed == SubscriptionFeed.ALL_CONFIGS || feed == SubscriptionFeed.SUB_1)
-    ) {
-      onStageChange("FALLBACK: SCANNING VLESS REALITY/TLS")
-      val vlessRaw =
-        runCatching { configFetcher.fetchRawSubscription(SubscriptionFeed.VLESS_ONLY) }.getOrNull()
-      if (!vlessRaw.isNullOrBlank()) {
-        val parsedVless = V2RayConfigParser.parseSubscriptionPayload(vlessRaw, maxConfigs = 600)
-        if (parsedVless.isNotEmpty()) {
-          parsedCount = maxOf(parsedCount, parsedVless.size)
-          val vlessPool = selectAntiDpiPool(parsedVless, antiDpiOnly)
-          val vlessTcp = latencyProbe.probeBatch(vlessPool)
-          val vlessCandidates =
-            sortCandidatesForAntiDpi(vlessTcp).take(MAX_FALLBACK_VERIFY_CANDIDATES)
-          if (vlessCandidates.isNotEmpty()) {
-            fbVerified =
-              probeFacebookBatch(vlessCandidates, maxGoodPingMs = maxGoodPing, onProgress = onProgress)
-                .filter { it.second > 0 }
-          }
-        }
-      }
-    }
-
-    onStageChange("GEO-TAGGING IPS")
-    val resolvedIps = fbVerified.map { it.first.resolvedIp }.filter { it.isNotBlank() }.distinct()
-    val ipToCountry = geoIpResolver.resolveCountries(resolvedIps)
-
-    val now = System.currentTimeMillis()
-    val entityMap = LinkedHashMap<String, ServerNodeEntity>()
-
-    for ((tcpRes, fbMs) in fbVerified) {
-      val cfg = tcpRes.config
-      val geoCode =
-        ipToCountry[tcpRes.resolvedIp]
-          ?: V2RayConfigParser.extractCountryHintFromRemark(cfg.remark)
-      val normCode = GeoRegionHelper.normalizeCountryCode(geoCode)
-      val countryName = GeoRegionHelper.countryNameFor(normCode)
-
-      entityMap[cfg.id] =
-        ServerNodeEntity(
-          id = cfg.id,
-          rawUri = cfg.rawUri,
-          protocol = cfg.protocol.name,
-          remark = cfg.remark,
-          host = cfg.host,
-          port = cfg.port,
-          resolvedIp = tcpRes.resolvedIp,
-          countryCode = normCode,
-          countryName = countryName,
-          latencyMs = fbMs,
-          transport = cfg.transport,
-          tlsSecurity = cfg.tlsSecurity,
-          sni = cfg.sni,
-          path = cfg.path,
-          userIdOrPassword = cfg.userIdOrPassword,
-          encryptionOrMethod = cfg.encryptionOrMethod,
-          lastCheckedAt = now,
-          facebookVerified = true,
-        )
-    }
-
-    val customEntities = serverDao.getCustomServersOnce()
-    val liveCustomEntities = ArrayList<ServerNodeEntity>()
-    if (customEntities.isNotEmpty()) {
-      val customParsed = customEntities.mapNotNull { V2RayConfigParser.parseSingleUri(it.rawUri) }
-      val customTcpAlive = latencyProbe.probeBatch(customParsed).filter { it.isAlive }
-      val customFbMap =
-        probeFacebookBatch(customTcpAlive, maxGoodPingMs = maxGoodPing)
-          .associate { it.first.config.id to (it.first.resolvedIp to it.second) }
-      val customNow = System.currentTimeMillis()
-      for (custom in customEntities) {
-        val pair = customFbMap[custom.id]
-        if (pair != null && pair.second > 0) {
-          liveCustomEntities.add(
-            custom.copy(
-              resolvedIp = pair.first.ifBlank { custom.resolvedIp },
-              latencyMs = pair.second,
-              lastCheckedAt = customNow,
-              isCustom = true,
-              facebookVerified = true,
-            )
-          )
-        }
-      }
-    }
-
-    if (updatedActiveEntity != null && !entityMap.containsKey(updatedActiveEntity.id)) {
-      entityMap[updatedActiveEntity.id] = updatedActiveEntity
-    } else if (!activeHealthy && activeExisting != null) {
-      entityMap.remove(activeExisting.id)
-    }
-
-    val finalEntities = entityMap.values.sortedBy { it.latencyMs }
-    serverDao.replaceFetchedServers(fetchedNodes = finalEntities, customNodes = liveCustomEntities)
-
-    val mergedAll = (finalEntities + liveCustomEntities).associateBy { it.id }.values
-    val mergedGood =
-      if (maxGoodPing > 0) mergedAll.filter { it.latencyMs < maxGoodPing } else mergedAll.toList()
-    val goodCount = mergedGood.size
-    val purgedCount = (parsedCount - goodCount).coerceAtLeast(0)
-    val duration = System.currentTimeMillis() - startMs
-    preferences.recordSyncCompleted(now, purgedCount)
-
-    serverDao.insertSyncLog(
-      SyncLogEntity(
-        timestamp = now,
-        feedName = feed.label,
-        fetchedCount = parsedCount,
-        liveCount = goodCount,
-        purgedCount = purgedCount,
-        durationMs = duration,
-        triggeredBy = triggeredBy,
-        statusMessage =
-          if (maxGoodPing > 0) "Facebook OK: $goodCount (<${maxGoodPing}ms) / $parsedCount • Purged $purgedCount"
-          else "Facebook OK: $goodCount / $parsedCount • Purged $purgedCount",
-      )
-    )
-    pruneExpiredAuditLogs(now)
-
-    val overallFastest = mergedGood.minByOrNull { it.latencyMs }?.toDomain()
-
-    return SyncOutcome(
-      fetchedCount = parsedCount,
-      liveCount = goodCount,
-      purgedCount = purgedCount,
-      activeServerStillHealthy = activeHealthy,
-      fastestServer = overallFastest,
-      durationMs = duration,
-    )
-  }
 
   private fun selectAntiDpiPool(
     configs: List<ParsedV2RayConfig>,
@@ -508,15 +359,6 @@ class ServerRepository(
     val encryptedPool = configs.filter { XrayConfigBuilder.antiDpiScore(it) > 0 }
     return if (encryptedPool.size >= 20) encryptedPool else configs
   }
-
-  private fun sortCandidatesForAntiDpi(tcpResults: List<ProbeResult>): List<ProbeResult> =
-    tcpResults
-      .filter { it.isAlive && it.latencyMs <= MAX_TCP_PRESCREEN_MS }
-      .sortedWith(
-        compareByDescending<ProbeResult> { XrayConfigBuilder.antiDpiScore(it.config) >= 70 }
-          .thenByDescending { XrayConfigBuilder.antiDpiScore(it.config) }
-          .thenBy { it.latencyMs }
-      )
 
   private suspend fun probeFacebookBatch(
     tcpResults: List<ProbeResult>,
@@ -580,9 +422,6 @@ class ServerRepository(
       host = host,
       port = port,
       resolvedIp = resolvedIp,
-      countryCode = "XX",
-      countryName = "Unknown Region",
-      regionGroup = GeoRegionHelper.regionGroupFor("XX"),
       latencyMs = tcpPing,
       transport = transport,
       tlsSecurity = tlsSecurity,
@@ -591,22 +430,17 @@ class ServerRepository(
       userIdOrPassword = userIdOrPassword,
       encryptionOrMethod = encryptionOrMethod,
       lastCheckedAt = System.currentTimeMillis(),
-      isCustom = false,
       facebookVerified = false,
     )
 
   companion object {
     const val AUDIT_LOG_RETENTION_MS = 24L * 60L * 60L * 1000L
     const val DEFAULT_MAX_GOOD_PING_MS = 0
-    private const val MAX_TCP_PRESCREEN_MS = 500
-    private const val MAX_XRAY_VERIFY_CANDIDATES = 96
-    private const val MAX_FALLBACK_VERIFY_CANDIDATES = 64
     private const val MAX_CUSTOM_IMPORT_CANDIDATES = 64
     private const val XRAY_PROBE_CONCURRENCY = 4
 
     fun create(context: Context): ServerRepository {
       val appCtx = context.applicationContext
-      XrayCoreController.ensureInitialized(appCtx)
       val db = VoltDatabase.getInstance(appCtx)
       val prefs = PreferencesStore(appCtx)
       return ServerRepository(
@@ -614,6 +448,7 @@ class ServerRepository(
         preferences = prefs,
         facebookProxyProbe = { node ->
           withContext(Dispatchers.IO) {
+            XrayCoreController.ensureInitialized(appCtx)
             val enableFragment = prefs.isTlsFragmentEnabledOnce()
             val tunnel = TunnelRuntime.state.value
             if (tunnel is TunnelState.Connected && tunnel.server.id == node.id) {
@@ -632,6 +467,7 @@ class ServerRepository(
         },
         facebookBatchProbe = { nodes, onNodeDone ->
           withContext(Dispatchers.IO) {
+            XrayCoreController.ensureInitialized(appCtx)
             val enableFragment = prefs.isTlsFragmentEnabledOnce()
             XrayCoreController.probeFacebookBatch(
               datDir = appCtx.filesDir,

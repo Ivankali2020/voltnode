@@ -9,15 +9,11 @@ import com.example.data.local.SyncLogEntity
 import com.example.data.remote.ProbeProgress
 import com.example.data.remote.XrayConfigBuilder
 import com.example.data.repository.ServerRepository
-import com.example.domain.model.GeoRegionHelper
-import com.example.domain.model.RegionBucket
 import com.example.domain.model.ServerNode
-import com.example.domain.model.SubscriptionFeed
 import com.example.domain.model.V2RayProtocol
 import com.example.vpn.TunnelRuntime
 import com.example.vpn.TunnelState
 import com.example.vpn.VoltVpnService
-import com.example.worker.SyncScheduler
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -53,7 +49,6 @@ sealed interface CustomImportUiState {
 
 enum class ServerSortColumn {
   LATENCY,
-  REGION,
   PROTOCOL,
   HOST,
 }
@@ -66,20 +61,13 @@ enum class ServerViewMode {
 data class MainUiState(
   val allServers: List<ServerNode> = emptyList(),
   val filteredServers: List<ServerNode> = emptyList(),
-  val regionBuckets: List<RegionBucket> = emptyList(),
   val fastestOverall: ServerNode? = null,
-  val fastestInRegion: ServerNode? = null,
-  val selectedRegionCode: String = "ALL",
   val selectedProtocol: V2RayProtocol? = null,
   val searchQuery: String = "",
   val tunnelState: TunnelState = TunnelState.Disconnected,
   val syncState: SyncBannerState = SyncBannerState.Idle,
   val syncLogs: List<SyncLogEntity> = emptyList(),
-  val autoSync15mEnabled: Boolean = true,
   val autoFailoverEnabled: Boolean = true,
-  val selectedFeed: SubscriptionFeed = SubscriptionFeed.VLESS_ONLY,
-  val lastSyncMs: Long = 0L,
-  val lastPurgedCount: Int = 0,
   val inspectedServer: ServerNode? = null,
   val inspectedXrayJson: String = "",
   val failoverNote: String = "",
@@ -95,8 +83,20 @@ data class MainUiState(
   val antiDpiOnlyEnabled: Boolean = true,
 )
 
+private data class BaseFilterInputs(
+  val protocol: V2RayProtocol?,
+  val searchQuery: String,
+  val inspectedServer: ServerNode?,
+)
+
+private data class TableControlInputs(
+  val sortColumn: ServerSortColumn,
+  val sortAscending: Boolean,
+  val viewMode: ServerViewMode,
+  val isPingingHero: Boolean,
+)
+
 private data class FilterInputs(
-  val regionCode: String,
   val protocol: V2RayProtocol?,
   val searchQuery: String,
   val inspectedServer: ServerNode?,
@@ -106,14 +106,22 @@ private data class FilterInputs(
   val isPingingHero: Boolean,
 )
 
-private data class PreferenceSnapshot(
-  val autoSync15m: Boolean,
+private data class PreferenceSyncFlags(
   val autoFailover: Boolean,
-  val feed: SubscriptionFeed,
   val tlsFragmentEnabled: Boolean,
   val antiDpiOnlyEnabled: Boolean,
-  val lastSyncMs: Long,
-  val lastPurged: Int,
+)
+
+private data class PreferenceTelemetry(
+  val failoverNote: String,
+  val isDarkTheme: Boolean,
+  val maxPingMs: Int,
+)
+
+private data class PreferenceSnapshot(
+  val autoFailover: Boolean,
+  val tlsFragmentEnabled: Boolean,
+  val antiDpiOnlyEnabled: Boolean,
   val failoverNote: String,
   val isDarkTheme: Boolean,
   val maxPingMs: Int,
@@ -131,7 +139,6 @@ class MainVpnViewModel(application: Application) : AndroidViewModel(application)
 
   private val repository = ServerRepository.create(application)
 
-  private val selectedRegionCode = MutableStateFlow("ALL")
   private val selectedProtocol = MutableStateFlow<V2RayProtocol?>(null)
   private val searchQuery = MutableStateFlow("")
   private val inspectedServer = MutableStateFlow<ServerNode?>(null)
@@ -143,68 +150,55 @@ class MainVpnViewModel(application: Application) : AndroidViewModel(application)
   private val isPingingHeroNode = MutableStateFlow(false)
 
   private val baseFilterGroup =
-    combine(selectedRegionCode, selectedProtocol, searchQuery, inspectedServer) {
-      region,
-      proto,
-      query,
-      inspected ->
-      listOf(region, proto, query, inspected)
+    combine(selectedProtocol, searchQuery, inspectedServer) { proto, query, inspected ->
+      BaseFilterInputs(proto, query, inspected)
     }
 
   private val tableControlGroup =
     combine(sortColumn, sortAscending, serverViewMode, isPingingHeroNode) { col, asc, mode, pinging ->
-      listOf(col, asc, mode, pinging)
+      TableControlInputs(col, asc, mode, pinging)
     }
 
   private val filterInputsFlow =
     combine(baseFilterGroup, tableControlGroup) { base, table ->
       FilterInputs(
-        regionCode = base[0] as String,
-        protocol = base[1] as V2RayProtocol?,
-        searchQuery = base[2] as String,
-        inspectedServer = base[3] as ServerNode?,
-        sortColumn = table[0] as ServerSortColumn,
-        sortAscending = table[1] as Boolean,
-        viewMode = table[2] as ServerViewMode,
-        isPingingHero = table[3] as Boolean,
+        protocol = base.protocol,
+        searchQuery = base.searchQuery,
+        inspectedServer = base.inspectedServer,
+        sortColumn = table.sortColumn,
+        sortAscending = table.sortAscending,
+        viewMode = table.viewMode,
+        isPingingHero = table.isPingingHero,
       )
     }
 
   private val preferenceSyncGroup =
     combine(
-      repository.preferences.autoSync15mEnabled,
       repository.preferences.autoFailoverEnabled,
-      repository.preferences.selectedFeed,
       repository.preferences.tlsFragmentEnabled,
       repository.preferences.antiDpiOnlyEnabled,
-    ) { autoSync, autoFailover, feed, tlsFragment, antiDpiOnly ->
-      listOf(autoSync, autoFailover, feed, tlsFragment, antiDpiOnly)
+    ) { autoFailover, tlsFragment, antiDpiOnly ->
+      PreferenceSyncFlags(autoFailover, tlsFragment, antiDpiOnly)
     }
 
   private val preferenceTelemetryGroup =
     combine(
-      repository.preferences.lastSyncMs,
-      repository.preferences.lastPurgedCount,
       repository.preferences.lastFailoverNote,
       repository.preferences.isDarkTheme,
       repository.preferences.maxPingMs,
-    ) { lastSync, lastPurged, failoverNote, isDark, maxPing ->
-      listOf(lastSync, lastPurged, failoverNote, isDark, maxPing)
+    ) { failoverNote, isDark, maxPing ->
+      PreferenceTelemetry(failoverNote, isDark, maxPing)
     }
 
   private val preferenceFlow =
     combine(preferenceSyncGroup, preferenceTelemetryGroup) { syncGroup, telGroup ->
       PreferenceSnapshot(
-        autoSync15m = syncGroup[0] as Boolean,
-        autoFailover = syncGroup[1] as Boolean,
-        feed = syncGroup[2] as SubscriptionFeed,
-        tlsFragmentEnabled = syncGroup[3] as Boolean,
-        antiDpiOnlyEnabled = syncGroup[4] as Boolean,
-        lastSyncMs = telGroup[0] as Long,
-        lastPurged = telGroup[1] as Int,
-        failoverNote = telGroup[2] as String,
-        isDarkTheme = telGroup[3] as Boolean,
-        maxPingMs = telGroup[4] as Int,
+        autoFailover = syncGroup.autoFailover,
+        tlsFragmentEnabled = syncGroup.tlsFragmentEnabled,
+        antiDpiOnlyEnabled = syncGroup.antiDpiOnlyEnabled,
+        failoverNote = telGroup.failoverNote,
+        isDarkTheme = telGroup.isDarkTheme,
+        maxPingMs = telGroup.maxPingMs,
       )
     }
 
@@ -235,51 +229,28 @@ class MainVpnViewModel(application: Application) : AndroidViewModel(application)
         val tunnel = data.tunnel
         val syncBanner = data.syncBanner
 
-        val buckets =
-          verifiedServers
-            .groupBy { it.countryCode }
-            .map { (code, group) ->
-              RegionBucket(
-                countryCode = code,
-                countryName = GeoRegionHelper.countryNameFor(code),
-                flagEmoji = GeoRegionHelper.flagEmojiFor(code),
-                count = group.size,
-                fastestMs = group.minOf { it.latencyMs },
-                regionGroup = GeoRegionHelper.regionGroupFor(code),
-              )
-            }
-            .sortedWith(compareBy<RegionBucket> { it.fastestMs }.thenByDescending { it.count })
-
         val q = filters.searchQuery.trim().lowercase()
         val filtered =
           verifiedServers
             .filter { node ->
-              val matchRegion =
-                filters.regionCode == "ALL" || node.countryCode == filters.regionCode
               val matchProto = filters.protocol == null || node.protocol == filters.protocol
               val matchQuery =
                 q.isEmpty() ||
                   node.remark.lowercase().contains(q) ||
                   node.host.lowercase().contains(q) ||
-                  node.countryCode.lowercase().contains(q) ||
-                  node.countryName.lowercase().contains(q)
-              matchRegion && matchProto && matchQuery
+                  node.protocol.label.lowercase().contains(q)
+              matchProto && matchQuery
             }
             .let { list ->
               val comparator: Comparator<ServerNode> =
                 when (filters.sortColumn) {
                   ServerSortColumn.LATENCY -> compareBy { it.latencyMs }
-                  ServerSortColumn.REGION -> compareBy<ServerNode> { it.countryCode }.thenBy { it.latencyMs }
                   ServerSortColumn.PROTOCOL -> compareBy<ServerNode> { it.protocol.name }.thenBy { it.latencyMs }
                   ServerSortColumn.HOST -> compareBy<ServerNode> { it.host.lowercase() }.thenBy { it.latencyMs }
                 }
               if (filters.sortAscending) list.sortedWith(comparator)
               else list.sortedWith(comparator.reversed())
             }
-
-        val regionPool =
-          if (filters.regionCode == "ALL") verifiedServers
-          else verifiedServers.filter { it.countryCode == filters.regionCode }
 
         val inspectedJson =
           filters.inspectedServer
@@ -289,20 +260,13 @@ class MainVpnViewModel(application: Application) : AndroidViewModel(application)
         MainUiState(
           allServers = verifiedServers,
           filteredServers = filtered,
-          regionBuckets = buckets,
           fastestOverall = verifiedServers.firstOrNull(),
-          fastestInRegion = regionPool.firstOrNull(),
-          selectedRegionCode = filters.regionCode,
           selectedProtocol = filters.protocol,
           searchQuery = filters.searchQuery,
           tunnelState = tunnel,
           syncState = syncBanner,
           syncLogs = logs,
-          autoSync15mEnabled = prefs.autoSync15m,
           autoFailoverEnabled = prefs.autoFailover,
-          selectedFeed = prefs.feed,
-          lastSyncMs = prefs.lastSyncMs,
-          lastPurgedCount = prefs.lastPurged,
           inspectedServer = filters.inspectedServer,
           inspectedXrayJson = inspectedJson,
           failoverNote = prefs.failoverNote,
@@ -327,51 +291,9 @@ class MainVpnViewModel(application: Application) : AndroidViewModel(application)
   init {
     viewModelScope.launch {
       repository.pruneExpiredAuditLogs()
-      if (repository.preferences.autoSync15mEnabled.first()) {
-        SyncScheduler.schedulePeriodic15mSync(getApplication())
-      }
       val existing = repository.liveServersFlow.first()
-      if (existing.none { it.facebookVerified }) {
-        triggerFullSync()
-      } else if (existing.any { it.latencyMs >= 500 }) {
+      if (existing.isNotEmpty() && existing.any { it.latencyMs >= 500 || !it.facebookVerified }) {
         recheckExistingPool()
-      }
-    }
-  }
-
-  fun triggerFullSync() {
-    if (syncBannerState.value is SyncBannerState.Running) return
-    viewModelScope.launch {
-      syncBannerState.value = SyncBannerState.Running("CONNECTING TO GITHUB", null)
-      try {
-        val outcome =
-          repository.syncAndBenchmark(
-            triggeredBy = "MANUAL",
-            onStageChange = { stage ->
-              val current = syncBannerState.value as? SyncBannerState.Running
-              syncBannerState.value = SyncBannerState.Running(stage, current?.progress)
-            },
-            onProgress = { progress ->
-              val current = syncBannerState.value as? SyncBannerState.Running
-              syncBannerState.value =
-                SyncBannerState.Running(current?.stage ?: "PROBING TCP LATENCY", progress)
-            },
-          )
-
-        handlePostSyncFailoverIfNeeded(
-          activeHealthy = outcome.activeServerStillHealthy,
-          replacement = outcome.fastestServer,
-        )
-
-        syncBannerState.value =
-          SyncBannerState.Completed(
-            liveCount = outcome.liveCount,
-            purgedCount = outcome.purgedCount,
-            durationMs = outcome.durationMs,
-          )
-      } catch (t: Throwable) {
-        syncBannerState.value =
-          SyncBannerState.Failed(t.message ?: "Failed to fetch barry-far/V2ray-Config")
       }
     }
   }
@@ -420,15 +342,12 @@ class MainVpnViewModel(application: Application) : AndroidViewModel(application)
         repository.preferences.isAutoFailoverOnce() &&
         replacement != null
     ) {
+      val replacementLabel = replacement.remark.ifBlank { replacement.host }
       repository.preferences.setLastFailoverNote(
-        "Active node returned -1ms on sweep. Auto-switched to ${replacement.countryCode} (${replacement.latencyMs}ms)."
+        "Active node returned -1ms on sweep. Auto-switched to $replacementLabel (${replacement.latencyMs}ms)."
       )
       connectToServer(replacement)
     }
-  }
-
-  fun selectRegion(countryCode: String) {
-    selectedRegionCode.value = countryCode
   }
 
   fun selectProtocolFilter(protocol: V2RayProtocol?) {
@@ -444,7 +363,7 @@ class MainVpnViewModel(application: Application) : AndroidViewModel(application)
   }
 
   fun connectFastestInSelection() {
-    val target = uiState.value.fastestInRegion ?: uiState.value.fastestOverall
+    val target = uiState.value.fastestOverall
     if (target != null) {
       connectToServer(target)
     }
@@ -473,17 +392,6 @@ class MainVpnViewModel(application: Application) : AndroidViewModel(application)
     context.startService(intent)
   }
 
-  fun toggleAutoSync15m(enabled: Boolean) {
-    viewModelScope.launch {
-      repository.preferences.setAutoSync15mEnabled(enabled)
-      if (enabled) {
-        SyncScheduler.schedulePeriodic15mSync(getApplication())
-      } else {
-        SyncScheduler.cancelPeriodicSync(getApplication())
-      }
-    }
-  }
-
   fun toggleAutoFailover(enabled: Boolean) {
     viewModelScope.launch { repository.preferences.setAutoFailoverEnabled(enabled) }
   }
@@ -494,13 +402,6 @@ class MainVpnViewModel(application: Application) : AndroidViewModel(application)
 
   fun toggleAntiDpiOnly(enabled: Boolean) {
     viewModelScope.launch { repository.preferences.setAntiDpiOnlyEnabled(enabled) }
-  }
-
-  fun selectFeed(feed: SubscriptionFeed) {
-    viewModelScope.launch {
-      repository.preferences.setSelectedFeed(feed)
-      triggerFullSync()
-    }
   }
 
   fun toggleDarkTheme(isDark: Boolean) {
@@ -576,24 +477,26 @@ class MainVpnViewModel(application: Application) : AndroidViewModel(application)
     if (isPingingHeroNode.value) return
     viewModelScope.launch {
       isPingingHeroNode.value = true
+      val serverLabel = server.remark.ifBlank { server.host }
       try {
         val ping = repository.pingAndRefreshServer(server)
         if (ping > 0) {
-          onResult("${server.countryCode} ping: ${ping}ms")
+          onResult("$serverLabel ping: ${ping}ms")
         } else {
           val tunnel = TunnelRuntime.state.value
           if (tunnel is TunnelState.Connected && tunnel.server.id == server.id) {
             val replacement = repository.getFastestServer()
             if (repository.preferences.isAutoFailoverOnce() && replacement != null) {
+              val replacementLabel = replacement.remark.ifBlank { replacement.host }
               repository.preferences.setLastFailoverNote(
-                "Ping check hit -1ms. Switched to ${replacement.countryCode} (${replacement.latencyMs}ms)."
+                "Ping check hit -1ms. Switched to $replacementLabel (${replacement.latencyMs}ms)."
               )
               connectToServer(replacement)
             } else {
               disconnectTunnel()
             }
           }
-          onResult("${server.countryCode} timed out (-1ms) and was removed")
+          onResult("$serverLabel timed out (-1ms) and was removed")
         }
       } finally {
         isPingingHeroNode.value = false

@@ -71,7 +71,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import com.example.domain.model.GeoRegionHelper
 import com.example.domain.model.ServerNode
 import com.example.domain.model.V2RayProtocol
 import com.example.ui.MainUiState
@@ -92,7 +91,6 @@ import com.example.vpn.TunnelState
 @Composable
 fun ServersDirectoryScreen(
   uiState: MainUiState,
-  onSelectRegion: (String) -> Unit,
   onSelectProtocol: (V2RayProtocol?) -> Unit,
   onSearchChange: (String) -> Unit,
   onConnectServer: (ServerNode) -> Unit,
@@ -108,21 +106,18 @@ fun ServersDirectoryScreen(
   var showFilterModal by remember { mutableStateOf(false) }
 
   val activeFilterCount =
-    (if (uiState.selectedRegionCode != "ALL") 1 else 0) +
-      (if (uiState.selectedProtocol != null) 1 else 0) +
+    (if (uiState.selectedProtocol != null) 1 else 0) +
       (if (uiState.maxPingMs > 0) 1 else 0) +
       (if (uiState.sortColumn != ServerSortColumn.LATENCY || !uiState.sortAscending) 1 else 0)
 
   if (showFilterModal) {
     ServerFilterModal(
       uiState = uiState,
-      onSelectRegion = onSelectRegion,
       onSelectProtocol = onSelectProtocol,
       onSetViewMode = onSetViewMode,
       onToggleSort = onToggleSort,
       onSetMaxPing = onSetMaxPing,
       onResetFilters = {
-        onSelectRegion("ALL")
         onSelectProtocol(null)
         onSearchChange("")
         onSetMaxPing(0)
@@ -151,7 +146,7 @@ fun ServersDirectoryScreen(
           onValueChange = onSearchChange,
           placeholder = {
             Text(
-              text = "Search country, host, or remark...",
+              text = "Search remark, protocol, or host...",
               style = MaterialTheme.typography.bodyMedium,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
               maxLines = 1,
@@ -232,7 +227,6 @@ fun ServersDirectoryScreen(
       val summaryParts = buildList {
         add("${uiState.filteredServers.size} FB OK")
         add(pingLabel)
-        if (uiState.selectedRegionCode != "ALL") add(uiState.selectedRegionCode)
         uiState.selectedProtocol?.let { add(it.label) }
         add(uiState.sortColumn.name + if (uiState.sortAscending) " ↑" else " ↓")
       }
@@ -252,7 +246,6 @@ fun ServersDirectoryScreen(
           modifier =
             Modifier.minimumInteractiveComponentSize()
               .clickable {
-                onSelectRegion("ALL")
                 onSelectProtocol(null)
                 onSearchChange("")
                 onSetMaxPing(0)
@@ -389,7 +382,7 @@ fun ServersDirectoryScreen(
                 text =
                   "Only nodes verified to open Facebook through Xray" +
                     (if (uiState.maxPingMs > 0) " under ${uiState.maxPingMs}ms" else "") +
-                    " are shown. Tap Re-Ping, Sync, or adjust filters.",
+                    " are shown. Tap Re-Ping, Import, or adjust filters.",
                 style = MaterialTheme.typography.bodyLarge,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
               )
@@ -525,7 +518,6 @@ private fun HeaderSquareActionButton(
 @Composable
 private fun ServerFilterModal(
   uiState: MainUiState,
-  onSelectRegion: (String) -> Unit,
   onSelectProtocol: (V2RayProtocol?) -> Unit,
   onSetViewMode: (ServerViewMode) -> Unit,
   onToggleSort: (ServerSortColumn) -> Unit,
@@ -703,32 +695,6 @@ private fun ServerFilterModal(
                       }
                     } else null,
                   modifier = Modifier.testTag("sort_chip_${col.name.lowercase()}"),
-                )
-              }
-            }
-          }
-
-          // Region Filter
-          Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            FilterSectionLabel("COUNTRY / REGION")
-            FlowRow(
-              horizontalArrangement = Arrangement.spacedBy(8.dp),
-              verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-              FilterChipBox(
-                label = "🌐 ALL (${uiState.allServers.size})",
-                selected = uiState.selectedRegionCode == "ALL",
-                onClick = { onSelectRegion("ALL") },
-                modifier = Modifier.testTag("region_chip_all"),
-              )
-              uiState.regionBuckets.forEach { bucket ->
-                val flag = GeoRegionHelper.flagEmojiFor(bucket.countryCode)
-                FilterChipBox(
-                  label = "$flag ${bucket.countryCode} • ${bucket.count}",
-                  selected = uiState.selectedRegionCode == bucket.countryCode,
-                  onClick = { onSelectRegion(bucket.countryCode) },
-                  modifier =
-                    Modifier.testTag("region_chip_${bucket.countryCode.lowercase()}"),
                 )
               }
             }

@@ -29,12 +29,12 @@ data class ProbeProgress(
   val purgedCount: Int,
 )
 
-class LatencyProbe(
+open class LatencyProbe(
   private val timeoutMs: Int = 1200,
   private val maxConcurrency: Int = 32,
 ) {
 
-  suspend fun probeSingle(host: String, port: Int): Pair<String, Int> =
+  open suspend fun probeSingle(host: String, port: Int): Pair<String, Int> =
     withContext(Dispatchers.IO) {
       if (host.isBlank() || port !in 1..65535) return@withContext "" to -1
       kotlinx.coroutines.withTimeoutOrNull(timeoutMs + 600L) {
@@ -53,7 +53,7 @@ class LatencyProbe(
       } ?: ("" to -1)
     }
 
-  suspend fun probeBatch(
+  open suspend fun probeBatch(
     configs: List<ParsedV2RayConfig>,
     onProgress: (ProbeProgress) -> Unit = {},
   ): List<ProbeResult> = coroutineScope {

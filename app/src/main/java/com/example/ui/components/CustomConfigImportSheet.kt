@@ -7,11 +7,6 @@ import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.camera.core.CameraSelector
-import androidx.camera.mlkit.vision.MlKitAnalyzer
-import androidx.camera.view.CameraController
-import androidx.camera.view.LifecycleCameraController
-import androidx.camera.view.PreviewView
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -22,12 +17,10 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -49,7 +42,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -62,11 +55,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.data.remote.V2RayConfigParser
-import com.example.domain.model.GeoRegionHelper
 import com.example.domain.model.ServerNode
 import com.example.ui.CustomImportUiState
 import com.example.ui.theme.ElectricYellow
@@ -75,14 +65,16 @@ import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.LocalBrutalPalette
 import com.example.ui.theme.PureBlack
 import com.example.ui.theme.SignalGreen
-import com.google.mlkit.vision.barcode.BarcodeScannerOptions
-import com.google.mlkit.vision.barcode.BarcodeScanning
-import com.google.mlkit.vision.barcode.common.Barcode
-import com.google.mlkit.vision.common.InputImage
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun CustomConfigImportSheet(
+  uriInput: String,
+  onUriInputChange: (String) -> Unit,
+  externalScannedQr: String?,
+  externalHint: String?,
+  onClearExternalQr: () -> Unit,
+  onOpenFullScreenQrScanner: () -> Unit,
   importState: CustomImportUiState,
   onImportRawText: (String) -> Unit,
   onResetState: () -> Unit,
@@ -93,8 +85,7 @@ fun CustomConfigImportSheet(
   val brutal = LocalBrutalPalette.current
   val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
-  var activeTab by remember { mutableIntStateOf(0) } // 0 = Clipboard / URI, 1 = QR Scan
-  var uriInput by remember { mutableStateOf("") }
+  var activeTab by remember { mutableIntStateOf(0) } // 0 = Clipboard / URI, 1 = QR fallback
   var localHint by remember { mutableStateOf<String?>(null) }
 
   var hasCameraPermission by remember {
@@ -104,13 +95,29 @@ fun CustomConfigImportSheet(
     )
   }
 
+  LaunchedEffect(externalScannedQr, externalHint) {
+    if (!externalScannedQr.isNullOrBlank()) {
+      onUriInputChange(externalScannedQr)
+      localHint = externalHint ?: "QR decoded. Checking latency..."
+      activeTab = 0
+      onClearExternalQr()
+      onImportRawText(externalScannedQr)
+    } else if (!externalHint.isNullOrBlank()) {
+      localHint = externalHint
+      onClearExternalQr()
+    }
+  }
+
   val cameraPermissionLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
       hasCameraPermission = granted
-      if (!granted) {
-        localHint = "Camera permission denied. Pick a QR image or paste from clipboard."
-      } else {
+      if (granted) {
         localHint = null
+        activeTab = 0
+        onOpenFullScreenQrScanner()
+      } else {
+        localHint = "Camera permission denied. Pick a QR image or paste from clipboard."
+        activeTab = 1
       }
     }
 
@@ -122,7 +129,7 @@ fun CustomConfigImportSheet(
         context = context,
         imageUri = uri,
         onDecoded = { rawQr ->
-          uriInput = rawQr
+          onUriInputChange(rawQr)
           localHint = "QR decoded. Checking latency..."
           activeTab = 0
           onImportRawText(rawQr)
@@ -207,7 +214,18 @@ fun CustomConfigImportSheet(
         ImportTabCell(
           title = "QR CODE",
           selected = activeTab == 1,
-          onClick = { activeTab = 1 },
+          onClick = {
+            val granted =
+              ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+                PackageManager.PERMISSION_GRANTED
+            hasCameraPermission = granted
+            if (granted) {
+              onOpenFullScreenQrScanner()
+            } else {
+              activeTab = 1
+              cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+            }
+          },
           modifier = Modifier.weight(1f).testTag("import_tab_qr"),
         )
       }
@@ -225,7 +243,7 @@ fun CustomConfigImportSheet(
               if (clip.isNullOrBlank()) {
                 localHint = "Clipboard is empty. Copy a vmess://, vless://, trojan://, ss://, or https:// subscription link first."
               } else {
-                uriInput = clip
+                onUriInputChange(clip)
                 val trimmedClip = clip.trim()
                 val looksLikeUrl =
                   (trimmedClip.startsWith("https://", ignoreCase = true) ||
@@ -282,7 +300,7 @@ fun CustomConfigImportSheet(
         OutlinedTextField(
           value = uriInput,
           onValueChange = {
-            uriInput = it
+            onUriInputChange(it)
             localHint = null
             if (importState !is CustomImportUiState.Idle) onResetState()
           },
@@ -346,7 +364,7 @@ fun CustomConfigImportSheet(
               color = HazardRed,
               modifier =
                 Modifier.clickable {
-                    uriInput = ""
+                    onUriInputChange("")
                     localHint = null
                     onResetState()
                   }
@@ -377,53 +395,51 @@ fun CustomConfigImportSheet(
           },
         )
       } else {
-        // QR Code Scanner Tab (Camera + Photo Picker)
-        if (hasCameraPermission) {
-          QrCameraScannerBox(
-            onQrDetected = { rawQr ->
-              uriInput = rawQr
-              localHint = "QR code scanned. Probing latency..."
-              activeTab = 0
-              onImportRawText(rawQr)
-            },
-            onScanError = { msg -> localHint = msg },
-          )
-        } else {
-          BrutalCard(
-            backgroundColor = MaterialTheme.colorScheme.surfaceVariant,
-            borderColor = brutal.cardBorder,
-            shadowColor = brutal.hardShadow,
-            contentPadding = PaddingValues(14.dp),
-          ) {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-              Text(
-                text = "CAMERA QR SCANNER",
-                style = MaterialTheme.typography.titleMedium,
-                color = brutal.accentText,
-              )
-              Text(
-                text = "Grant camera access to scan V2Ray QR codes live, or pick a saved QR screenshot.",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-              )
-              BrutalButton(
-                label = "ENABLE CAMERA FOR QR",
-                onClick = { cameraPermissionLauncher.launch(Manifest.permission.CAMERA) },
-                fillWidth = true,
-                backgroundColor = ElectricYellow,
-                contentColor = PureBlack,
-                borderColor = brutal.cardBorder,
-                shadowColor = brutal.hardShadow,
-                modifier = Modifier.fillMaxWidth().testTag("grant_camera_qr_button"),
-                leadingIcon = {
-                  Icon(
-                    imageVector = Icons.Default.QrCodeScanner,
-                    contentDescription = null,
-                    tint = PureBlack,
-                  )
-                },
-              )
-            }
+        // Fallback if camera permission is not yet granted
+        BrutalCard(
+          backgroundColor = MaterialTheme.colorScheme.surfaceVariant,
+          borderColor = brutal.cardBorder,
+          shadowColor = brutal.hardShadow,
+          contentPadding = PaddingValues(14.dp),
+        ) {
+          Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(
+              text = "CAMERA QR SCANNER",
+              style = MaterialTheme.typography.titleMedium,
+              color = brutal.accentText,
+            )
+            Text(
+              text =
+                if (hasCameraPermission)
+                  "Open the full-screen QR scanner or pick a saved QR image."
+                else
+                  "Grant camera access to open the full-screen QR scanner, or pick a saved QR screenshot.",
+              style = MaterialTheme.typography.bodyMedium,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            BrutalButton(
+              label = if (hasCameraPermission) "OPEN QR SCANNER" else "ENABLE CAMERA FOR QR",
+              onClick = {
+                if (hasCameraPermission) {
+                  onOpenFullScreenQrScanner()
+                } else {
+                  cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                }
+              },
+              fillWidth = true,
+              backgroundColor = ElectricYellow,
+              contentColor = PureBlack,
+              borderColor = brutal.cardBorder,
+              shadowColor = brutal.hardShadow,
+              modifier = Modifier.fillMaxWidth().testTag("grant_camera_qr_button"),
+              leadingIcon = {
+                Icon(
+                  imageVector = Icons.Default.QrCodeScanner,
+                  contentDescription = null,
+                  tint = PureBlack,
+                )
+              },
+            )
           }
         }
 
@@ -511,8 +527,7 @@ fun CustomConfigImportSheet(
               )
               if (firstNode != null) {
                 Text(
-                  text =
-                    "${GeoRegionHelper.flagEmojiFor(firstNode.countryCode)} ${firstNode.remark} (FB ${firstNode.latencyMs}ms)",
+                  text = "${firstNode.remark} (FB ${firstNode.latencyMs}ms)",
                   style = MaterialTheme.typography.bodyLarge,
                   fontWeight = FontWeight.Bold,
                   color = PureBlack,
@@ -574,135 +589,6 @@ private fun ImportTabCell(
       fontWeight = FontWeight.Bold,
       color = if (selected) PureBlack else MaterialTheme.colorScheme.onSurface,
     )
-  }
-}
-
-@Composable
-private fun QrCameraScannerBox(
-  onQrDetected: (String) -> Unit,
-  onScanError: (String) -> Unit,
-) {
-  val context = LocalContext.current
-  val lifecycleOwner = LocalLifecycleOwner.current
-  var detectedOnce by remember { mutableStateOf(false) }
-
-  val barcodeScanner = remember {
-    val options =
-      BarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build()
-    BarcodeScanning.getClient(options)
-  }
-
-  val cameraController = remember {
-    LifecycleCameraController(context).apply {
-      cameraSelector = CameraSelector.DEFAULT_BACK_CAMERA
-    }
-  }
-
-  DisposableEffect(lifecycleOwner) {
-    val executor = ContextCompat.getMainExecutor(context)
-    cameraController.setImageAnalysisAnalyzer(
-      executor,
-      MlKitAnalyzer(
-        listOf(barcodeScanner),
-        CameraController.COORDINATE_SYSTEM_VIEW_REFERENCED,
-        executor,
-      ) { result ->
-        if (detectedOnce) return@MlKitAnalyzer
-        val err = result?.getThrowable(barcodeScanner)
-        if (err != null) {
-          onScanError(err.message ?: "QR scanner error")
-          return@MlKitAnalyzer
-        }
-        val rawValue =
-          result?.getValue(barcodeScanner)?.firstOrNull { !it.rawValue.isNullOrBlank() }?.rawValue
-        if (!rawValue.isNullOrBlank()) {
-          detectedOnce = true
-          onQrDetected(rawValue.trim())
-        }
-      },
-    )
-    cameraController.bindToLifecycle(lifecycleOwner)
-
-    onDispose {
-      cameraController.clearImageAnalysisAnalyzer()
-      cameraController.unbind()
-      barcodeScanner.close()
-    }
-  }
-
-  Box(
-    modifier =
-      Modifier.fillMaxWidth()
-        .height(230.dp)
-        .background(PureBlack)
-        .border(BrutalBorderWidth, ElectricYellow)
-  ) {
-    AndroidView(
-      factory = { ctx ->
-        PreviewView(ctx).apply {
-          implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-          controller = cameraController
-        }
-      },
-      modifier = Modifier.fillMaxSize(),
-    )
-
-    // Minimal Brutalist viewfinder reticle
-    Box(
-      modifier =
-        Modifier.size(150.dp)
-          .align(Alignment.Center)
-          .border(2.dp, ElectricYellow)
-    )
-
-    Box(
-      modifier =
-        Modifier.align(Alignment.BottomCenter)
-          .padding(bottom = 8.dp)
-          .background(PureBlack.copy(alpha = 0.82f))
-          .border(1.dp, ElectricYellow)
-          .padding(horizontal = 10.dp, vertical = 4.dp)
-    ) {
-      Text(
-        text = "ALIGN V2RAY QR INSIDE FRAME",
-        style = MaterialTheme.typography.labelSmall,
-        fontFamily = JetBrainsMonoFamily,
-        color = ElectricYellow,
-      )
-    }
-  }
-}
-
-private fun decodeQrFromImageUri(
-  context: Context,
-  imageUri: android.net.Uri,
-  onDecoded: (String) -> Unit,
-  onError: (String) -> Unit,
-) {
-  val scanner =
-    BarcodeScanning.getClient(
-      BarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build()
-    )
-  try {
-    val image = InputImage.fromFilePath(context, imageUri)
-    scanner
-      .process(image)
-      .addOnSuccessListener { barcodes ->
-        val raw = barcodes.firstOrNull { !it.rawValue.isNullOrBlank() }?.rawValue?.trim()
-        if (raw.isNullOrBlank()) {
-          onError("No QR code found in selected image.")
-        } else {
-          onDecoded(raw)
-        }
-        scanner.close()
-      }
-      .addOnFailureListener { e ->
-        onError(e.message ?: "Unable to read QR code from image.")
-        scanner.close()
-      }
-  } catch (t: Throwable) {
-    scanner.close()
-    onError(t.message ?: "Failed to open selected image.")
   }
 }
 
