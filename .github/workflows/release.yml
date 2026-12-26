@@ -1,0 +1,183 @@
+name: Build and Release APK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  pr-check:
+    name: PR Test & Debug Build
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Prepare debug keystore
+        run: |
+          if [ -f debug.keystore.base64 ]; then
+            tr -d ' \t\r\n' < debug.keystore.base64 | base64 --decode > debug.keystore
+          elif [ ! -f debug.keystore ]; then
+            keytool -genkeypair -v -keystore debug.keystore \
+              -storepass android -alias androiddebugkey -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Run unit tests
+        run: ./gradlew :app:testDebugUnitTest --no-daemon
+
+      - name: Build Debug APK
+        run: ./gradlew :app:assembleDebug --no-daemon
+
+  release:
+    name: Build & Release APK
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Decode & verify signing keystores
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -f debug.keystore.base64 ]; then
+            tr -d ' \t\r\n' < debug.keystore.base64 | base64 --decode > debug.keystore
+          elif [ ! -f debug.keystore ]; then
+            keytool -genkeypair -v -keystore debug.keystore \
+              -storepass android -alias androiddebugkey -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+          if [ -n "$KEYSTORE_BASE64" ] || [ -n "$STORE_PASSWORD" ] || [ -n "$KEY_PASSWORD" ]; then
+            if [ -z "$KEYSTORE_BASE64" ] || [ -z "$STORE_PASSWORD" ] || [ -z "$KEY_PASSWORD" ]; then
+              echo "Partial signing secrets detected. Set all three: KEYSTORE_BASE64, STORE_PASSWORD, and KEY_PASSWORD." >&2
+              exit 1
+            fi
+            printf '%s' "$KEYSTORE_BASE64" | tr -d ' \t\r\n' | base64 --decode > my-upload-key.jks
+            if ! keytool -list -keystore my-upload-key.jks -storepass "$STORE_PASSWORD" -alias upload >/dev/null 2>&1; then
+              echo "Cannot open keystore or missing key alias 'upload' (required by app/build.gradle.kts)." >&2
+              exit 1
+            fi
+            echo "USE_REPO_FALLBACK_KEY=false" >> "$GITHUB_ENV"
+            echo "Using repository upload keystore secrets for release signing."
+          else
+            echo "::warning::No release signing secrets configured. Signing release APK with the repository's debug.keystore (suitable for direct APK installs, not Google Play)."
+            rm -f my-upload-key.jks
+            keytool -importkeystore -noprompt \
+              -srckeystore debug.keystore -srcstorepass android -srcalias androiddebugkey -srckeypass android \
+              -destkeystore my-upload-key.jks -deststorepass android -destalias upload -destkeypass android
+            echo "USE_REPO_FALLBACK_KEY=true" >> "$GITHUB_ENV"
+          fi
+
+      - name: Set release version from run number
+        env:
+          VERSION_CODE: ${{ github.run_number }}
+          VERSION_NAME: 1.0.${{ github.run_number }}
+        run: |
+          sed -i -E "s/^([[:space:]]*versionCode[[:space:]]*=[[:space:]]*)[0-9]+/\1${VERSION_CODE}/" app/build.gradle.kts
+          sed -i -E "s/^([[:space:]]*versionName[[:space:]]*=[[:space:]]*)\"[^\"]*\"/\1\"${VERSION_NAME}\"/" app/build.gradle.kts
+          grep -qE "^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*${VERSION_CODE}$" app/build.gradle.kts
+          grep -qE "^[[:space:]]*versionName[[:space:]]*=[[:space:]]*\"${VERSION_NAME}\"$" app/build.gradle.kts
+
+      - name: Run unit tests
+        run: ./gradlew :app:testDebugUnitTest --no-daemon
+
+      - name: Build signed Release APK
+        env:
+          KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
+          SECRET_STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          SECRET_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ "$USE_REPO_FALLBACK_KEY" = "true" ]; then
+            export STORE_PASSWORD="android"
+            export KEY_PASSWORD="android"
+          else
+            export STORE_PASSWORD="$SECRET_STORE_PASSWORD"
+            export KEY_PASSWORD="$SECRET_KEY_PASSWORD"
+          fi
+          ./gradlew :app:assembleRelease --no-daemon
+
+      - name: Package Release APK & checksum
+        id: pkg
+        env:
+          VERSION_NAME: 1.0.${{ github.run_number }}
+        run: |
+          APK_PATH="$(find app/build/outputs/apk/release -maxdepth 1 -name '*.apk' ! -name '*-unsigned.apk' | head -n 1)"
+          if [ -z "$APK_PATH" ]; then
+            echo "Signed release APK not found in app/build/outputs/apk/release." >&2
+            exit 1
+          fi
+          mkdir -p dist
+          OUT_NAME="VoltNode-v${VERSION_NAME}-release.apk"
+          cp "$APK_PATH" "dist/${OUT_NAME}"
+          (cd dist && sha256sum "${OUT_NAME}" > "${OUT_NAME}.sha256")
+          echo "apk_name=${OUT_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Release APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: voltnode-release-apk
+          path: |
+            dist/${{ steps.pkg.outputs.apk_name }}
+            dist/${{ steps.pkg.outputs.apk_name }}.sha256
+          if-no-files-found: error
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: Release v1.0.${{ github.run_number }}
+          body: "Automated release build from ${{ github.ref_name }} branch."
+          files: |
+            dist/${{ steps.pkg.outputs.apk_name }}
+            dist/${{ steps.pkg.outputs.apk_name }}.sha256
+          generate_release_notes: true
+
+      - name: Clean up temporary keystores
+        if: always()
+        run: rm -f my-upload-key.jks debug.keystore
