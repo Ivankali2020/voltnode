@@ -9,11 +9,11 @@ plugins {
 }
 
 android {
-  namespace = "com.example"
+  namespace = "com.jaden"
   compileSdk { version = release(36) { minorApiLevel = 1 } }
 
   defaultConfig {
-    applicationId = "com.aistudio.voltnode.kxmpzq"
+    applicationId = "com.jaden.voltnode"
     minSdk = 24
     targetSdk = 36
     versionCode = 1

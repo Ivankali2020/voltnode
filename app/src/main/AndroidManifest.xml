@@ -45,6 +45,20 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="vpn_tunnel" />
         </service>
+
+        <receiver
+            android:name=".widget.VoltWidgetProvider"
+            android:exported="true"
+            android:label="@string/app_name">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="com.jaden.widget.ACTION_TOGGLE_VPN" />
+                <action android:name="com.jaden.widget.ACTION_REFRESH" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/voltnode_widget_info" />
+        </receiver>
     </application>
 
 </manifest>
