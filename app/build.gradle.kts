@@ -68,6 +68,20 @@ android {
     includeInApk = false
     includeInBundle = true
   }
+  packaging {
+    jniLibs {
+      useLegacyPackaging = true
+    }
+  }
+  val splitPerAbi = providers.gradleProperty("splitPerAbi").orNull.toBoolean()
+  splits {
+    abi {
+      isEnable = splitPerAbi
+      reset()
+      include("arm64-v8a", "armeabi-v7a")
+      isUniversalApk = false
+    }
+  }
 }
 
 // Configure the Secrets Gradle Plugin to use .env and .env.example files

@@ -127,7 +127,7 @@ jobs:
       - name: Run unit tests
         run: ./gradlew :app:testDebugUnitTest --no-daemon
 
-      - name: Build signed Release APK
+      - name: Build signed Release APKs (split per ABI)
         env:
           KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
           SECRET_STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
@@ -140,31 +140,44 @@ jobs:
             export STORE_PASSWORD="$SECRET_STORE_PASSWORD"
             export KEY_PASSWORD="$SECRET_KEY_PASSWORD"
           fi
-          ./gradlew :app:assembleRelease --no-daemon
+          ./gradlew :app:assembleRelease -PsplitPerAbi=true --no-daemon
 
-      - name: Package Release APK & checksum
-        id: pkg
+      - name: Package Release APKs & checksums
         env:
           VERSION_NAME: 1.0.${{ github.run_number }}
         run: |
-          APK_PATH="$(find app/build/outputs/apk/release -maxdepth 1 -name '*.apk' ! -name '*-unsigned.apk' | head -n 1)"
-          if [ -z "$APK_PATH" ]; then
-            echo "Signed release APK not found in app/build/outputs/apk/release." >&2
+          rm -rf dist
+          mkdir -p dist
+          FOUND=0
+          for apk in app/build/outputs/apk/release/*.apk; do
+            [ -e "$apk" ] || continue
+            case "$apk" in
+              *-unsigned.apk) continue ;;
+            esac
+            BASE="$(basename "$apk")"
+            if echo "$BASE" | grep -q "arm64-v8a"; then
+              ABI="arm64-v8a"
+            elif echo "$BASE" | grep -q "armeabi-v7a"; then
+              ABI="armeabi-v7a"
+            else
+              ABI="universal"
+            fi
+            OUT_NAME="VoltNode-v${VERSION_NAME}-${ABI}-release.apk"
+            cp "$apk" "dist/${OUT_NAME}"
+            (cd dist && sha256sum "${OUT_NAME}" > "${OUT_NAME}.sha256")
+            echo "Packaged dist/${OUT_NAME}"
+            FOUND=$((FOUND + 1))
+          done
+          if [ "$FOUND" -eq 0 ]; then
+            echo "No signed release APKs found in app/build/outputs/apk/release." >&2
             exit 1
           fi
-          mkdir -p dist
-          OUT_NAME="VoltNode-v${VERSION_NAME}-release.apk"
-          cp "$APK_PATH" "dist/${OUT_NAME}"
-          (cd dist && sha256sum "${OUT_NAME}" > "${OUT_NAME}.sha256")
-          echo "apk_name=${OUT_NAME}" >> "$GITHUB_OUTPUT"
 
-      - name: Upload Release APK Artifact
+      - name: Upload Release APK Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: voltnode-release-apk
-          path: |
-            dist/${{ steps.pkg.outputs.apk_name }}
-            dist/${{ steps.pkg.outputs.apk_name }}.sha256
+          name: voltnode-release-apks
+          path: dist/*
           if-no-files-found: error
 
       - name: Create GitHub Release
@@ -172,10 +185,8 @@ jobs:
         with:
           tag_name: v1.0.${{ github.run_number }}
           name: Release v1.0.${{ github.run_number }}
-          body: "Automated release build from ${{ github.ref_name }} branch."
-          files: |
-            dist/${{ steps.pkg.outputs.apk_name }}
-            dist/${{ steps.pkg.outputs.apk_name }}.sha256
+          body: "Automated release build from ${{ github.ref_name }} branch. Most modern phones use arm64-v8a; older 32-bit phones use armeabi-v7a."
+          files: dist/*
           generate_release_notes: true
 
       - name: Clean up temporary keystores
